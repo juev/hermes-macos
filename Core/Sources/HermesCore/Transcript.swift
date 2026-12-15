@@ -97,6 +97,17 @@ public struct AssistantTurn: Sendable, Equatable {
     public var interrupted: Bool
     /// When the first row of the turn was written down.
     public var timestamp: Date?
+    public var interim: [String] = []
+    /// A notification describes the answer, even when public progress is also visible.
+    var finalText: String?
+    public var answer: String {
+        if let finalText { return finalText }
+        var remaining = text
+        for update in interim where remaining.hasPrefix(update) {
+            remaining = remaining.dropFirst(update.count).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return remaining
+    }
 
     public init(key: String, parts: [Part], streaming: Bool = false, error: String? = nil, interrupted: Bool = false, timestamp: Date? = nil) {
         self.key = key
@@ -138,11 +149,19 @@ public struct AssistantTurn: Sendable, Equatable {
     }
 }
 
-public enum ChatItem: Sendable, Equatable {
+public enum ChatItem: Sendable, Equatable, Identifiable {
     case user(UserBubble)
     case assistant(AssistantTurn)
     /// A cron job's report, which the dashboard filed as a message of the person.
     case cronReport(CronReport)
+
+    public var id: String {
+        switch self {
+        case .user(let user): user.key
+        case .assistant(let turn): turn.key
+        case .cronReport(let report): report.key
+        }
+    }
 
     /// When the item happened, where the dashboard says.
     public var timestamp: Date? {
@@ -174,7 +193,7 @@ public enum Transcript {
                 // A cron job files its report as a message of the person; it is the job that speaks.
                 if let report = ServiceMessages.cronReport(message.text) {
                     items.append(.cronReport(CronReport(
-                        key: "c\(message.rowID)",
+                        key: "c\(message.stableID)",
                         job: report.job,
                         text: report.report,
                         timestamp: message.timestamp
@@ -198,7 +217,7 @@ public enum Transcript {
                 let (text, attachments) = TextParsing.splitUserText(written)
                 let images = message.images.map { Attachment(path: $0, name: "image", isImage: true) }
                 items.append(.user(UserBubble(
-                    key: "u\(message.rowID)",
+                    key: "u\(message.stableID)",
                     text: text,
                     attachments: attachments + images,
                     rowID: message.rowID,
@@ -209,7 +228,9 @@ public enum Transcript {
                 )))
 
             case "assistant":
+                if message.text.isEmpty && message.toolCalls.isEmpty && message.commentary.isEmpty && message.reasoning?.isEmpty != false { continue }
                 var parts = current?.parts ?? []
+                parts.append(contentsOf: message.commentary.map(Part.text))
                 if let reasoning = message.reasoning, !reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     parts.append(.reasoning(reasoning))
                 }
@@ -224,11 +245,13 @@ public enum Transcript {
                         arguments: call.arguments
                     )))
                 }
+                let progress = (current?.interim ?? []) + message.commentary
                 current = AssistantTurn(
-                    key: current?.key ?? "a\(message.rowID)",
+                    key: current?.key ?? "a\(message.stableID)",
                     parts: parts,
                     timestamp: current?.timestamp ?? message.timestamp
                 )
+                current?.interim = progress
 
             case "tool":
                 guard var turn = current else { continue }

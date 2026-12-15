@@ -80,25 +80,22 @@ public protocol HTTPTransport: Sendable {
 /// browser and never loads itself.
 public final class URLSessionTransport: HTTPTransport, @unchecked Sendable {
     private let session: URLSession
+    private let redirects: RouteRedirects
 
-    public init(timeout: TimeInterval = 30, proxy: TailnetProxy? = nil) {
-        let configuration = URLSessionConfiguration.ephemeral
+    public init(timeout: TimeInterval = 30, route: NetworkRoute = .system) {
+        redirects = RouteRedirects(route)
+        let configuration = route.configuration()
         configuration.timeoutIntervalForRequest = timeout
         configuration.timeoutIntervalForResource = timeout * 2
         configuration.httpCookieStorage = nil
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.waitsForConnectivity = false
-        // A dashboard the built-in tailnet reaches goes through the node's proxy; without one the
-        // session keeps the proxies of the system.
-        configuration.connectionProxyDictionary = proxy?.settings
         session = URLSession(configuration: configuration)
     }
 
-    /// The proxy this session sends its requests through, for a test that checks the wiring.
-    var proxySettings: [AnyHashable: Any]? { session.configuration.connectionProxyDictionary }
-
     public func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        try redirects.route.validate(request.url)
         var urlRequest = URLRequest(url: request.url)
         urlRequest.httpMethod = request.method
         urlRequest.httpBody = request.body
@@ -108,7 +105,7 @@ public final class URLSessionTransport: HTTPTransport, @unchecked Sendable {
         for (name, value) in request.headers {
             urlRequest.setValue(value, forHTTPHeaderField: name)
         }
-        let (data, response) = try await session.data(for: urlRequest)
+        let (data, response) = try await session.data(for: urlRequest, delegate: redirects)
         let http = response as? HTTPURLResponse
         var headers: [String: String] = [:]
         for (name, value) in http?.allHeaderFields ?? [:] {

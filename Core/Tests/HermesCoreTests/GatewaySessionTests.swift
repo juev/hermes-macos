@@ -72,6 +72,33 @@ struct DashboardSessionTests {
         }
         #expect(storage.saved[server] == nil)
         #expect(await session.currentTokens == nil)
+        await #expect(throws: SessionError.signInRequired) { try await session.sessions() }
+        #expect(transport.requests.count == 1)
+    }
+
+    @Test func refreshCannotMoveTheSessionToAnotherUser() async throws {
+        let transport = StubTransport([response(#"{"access_token":"new","user_id":"b","expires_at":4102444800}"#)])
+        let session = DashboardSession(endpoint: endpoint, transport: transport)
+        try await session.adopt(Tokens(accessToken: "old", refreshToken: "rt", expiresAt: 10, userID: "a"))
+        await #expect(throws: SessionError.signInRequired) { try await session.sessions() }
+        #expect(transport.requests.count == 1)
+    }
+
+    @Test func aRefreshKeepsTheOfflineProfileWithoutUserID() async throws {
+        let transport = StubTransport([response(#"{"access_token":"new","refresh_token":"rotated","expires_at":4102444800}"#)])
+        let session = DashboardSession(endpoint: endpoint, transport: transport)
+        let first = Tokens(accessToken: "old", refreshToken: "rt", expiresAt: 10)
+        try await session.adopt(first)
+        async let left = session.accessToken()
+        async let right = session.accessToken()
+        let values = try await [left, right]
+        #expect(values == ["new", "new"])
+        #expect(transport.requests.count == 1)
+        let renewed = try #require(await session.currentTokens)
+        let saved = try JSONDecoder().decode(Tokens.self, from: JSONEncoder().encode(renewed))
+        let original = ChatCache.history(server: server, tokens: first)
+        #expect(ChatCache.history(server: server, tokens: saved).rootDirectory == original.rootDirectory)
+        #expect(ChatCache.history(server: server, tokens: Tokens(accessToken: "new")).rootDirectory != original.rootDirectory)
     }
 
     @Test("An unreachable identity provider keeps the tokens for a later try")

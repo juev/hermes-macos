@@ -7,44 +7,47 @@ import Security
 @MainActor
 struct PushStore {
     private let defaults: UserDefaults
-    private static let serverKey = "org.evsyukov.hermes.macos.push.server"
-    private static let topicKey = "org.evsyukov.hermes.macos.push.topic"
-    private static let deviceKey = "org.evsyukov.hermes.macos.push.device"
+    private let profile: String
+    private var serverKey: String { "org.evsyukov.hermes.macos.push.server." + profile }
+    private var topicKey: String { "org.evsyukov.hermes.macos.push.topic." + profile }
+    private var deviceKey: String { "org.evsyukov.hermes.macos.push.device." + profile }
+    var enabledKey: String { "org.evsyukov.hermes.macos.push.enabled." + profile }
 
-    init(defaults: UserDefaults = .standard) {
+    init(profile: String, defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        self.profile = profile
     }
 
     var server: String {
-        get { defaults.string(forKey: Self.serverKey) ?? "" }
-        nonmutating set { defaults.set(newValue, forKey: Self.serverKey) }
+        get { defaults.string(forKey: serverKey) ?? "" }
+        nonmutating set { defaults.set(newValue, forKey: serverKey) }
     }
 
     var topic: String {
-        get { defaults.string(forKey: Self.topicKey) ?? "" }
-        nonmutating set { defaults.set(newValue, forKey: Self.topicKey) }
+        get { defaults.string(forKey: topicKey) ?? "" }
+        nonmutating set { defaults.set(newValue, forKey: topicKey) }
     }
 
     /// A stable id of this Mac, so a new registration replaces the old one.
     var device: String {
-        if let known = defaults.string(forKey: Self.deviceKey) { return known }
+        if let known = defaults.string(forKey: deviceKey) { return known }
         let made = "mac-" + UUID().uuidString
-        defaults.set(made, forKey: Self.deviceKey)
+        defaults.set(made, forKey: deviceKey)
         return made
     }
 
     func loadKeys() -> PushKeys? {
-        AppSecrets.vault.push().keys
+        AppSecrets.vault.push(for: profile).keys
     }
 
     func saveKeys(_ keys: PushKeys) throws {
-        var secrets = AppSecrets.vault.push()
+        var secrets = AppSecrets.vault.push(for: profile)
         secrets.keys = keys
-        AppSecrets.vault.savePush(secrets)
+        try AppSecrets.vault.savePush(secrets, for: profile)
     }
 
     func loadCredentials() -> NtfyCredentials? {
-        let secrets = AppSecrets.vault.push()
+        let secrets = AppSecrets.vault.push(for: profile)
         if let token = secrets.token, !token.isEmpty {
             return NtfyCredentials(kind: .token(token))
         }
@@ -53,14 +56,18 @@ struct PushStore {
     }
 
     func saveCredentials(user: String, password: String) throws {
-        var secrets = AppSecrets.vault.push()
+        var secrets = AppSecrets.vault.push(for: profile)
         secrets.user = user
         secrets.password = password
-        AppSecrets.vault.savePush(secrets)
+        try AppSecrets.vault.savePush(secrets, for: profile)
     }
 
-    func forgetCredentials() {
-        Keychain.remove(account: "push-credentials")
+    func forgetCredentials() throws {
+        try AppSecrets.vault.savePush(.init(keys: loadKeys()), for: profile)
+    }
+
+    func forgetSettings() {
+        for key in [serverKey, topicKey, enabledKey] { defaults.removeObject(forKey: key) }
     }
 }
 

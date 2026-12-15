@@ -272,7 +272,7 @@ struct GatewayConnectionTests {
         _ = try await connection.start(timeout: .seconds(5))
 
         // Nothing follows the ready frame: the socket is open on the transport and dead on the wire,
-        // which is what a tailnet node leaves behind once its path to the dashboard is gone.
+        // which a proxy can leave behind once its path to the dashboard is gone.
         var ended = false
         for _ in 0..<100 where !ended {
             try await Task.sleep(for: .milliseconds(20))

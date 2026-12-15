@@ -14,11 +14,12 @@ public actor ChatAdmin {
     }
 
     public func rename(storedID: String, title: String) async throws {
-        let live = try await join(storedID)
+        let binding = try await gateway.binding()
+        let live = try await join(storedID, binding: binding)
         defer {
-            Task { _ = try? await gateway.call("session.close", params: ["session_id": .string(live)]) }
+            Task { _ = try? await gateway.call(on: binding, "session.close", params: ["session_id": .string(live)]) }
         }
-        _ = try await gateway.call("session.title", params: [
+        _ = try await gateway.call(on: binding, "session.title", params: [
             "session_id": .string(live),
             "title": .string(title)
         ])
@@ -36,12 +37,10 @@ public actor ChatAdmin {
     }
 
     /// Joins a stored chat without its history, for as long as one call needs it.
-    private func join(_ storedID: String) async throws -> String {
-        let answer = try await gateway.call("session.resume", params: [
-            "session_id": .string(storedID),
-            "lazy": true,
-            "omit_messages": true
-        ], timeout: .seconds(120))
+    private func join(_ storedID: String, binding: GatewaySession.Binding) async throws -> String {
+        var params: [String: JSONValue] = ["session_id": .string(storedID), "omit_messages": true]
+        if !binding.canonical { params["lazy"] = true }
+        let answer = try await gateway.call(on: binding, "session.resume", params: params, timeout: .seconds(120))
         guard let live = answer["session_id"]?.scalarString, !live.isEmpty else {
             throw ChatError.noLiveSession
         }

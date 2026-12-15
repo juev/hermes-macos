@@ -109,9 +109,11 @@ public protocol PushStreamProvider: Sendable {
 
 /// The stream of `URLSession`, one line at a time.
 public struct URLSessionLineStream: PushStreamProvider {
-    public init() {}
+    private let route: NetworkRoute
+    public init(route: NetworkRoute = .system) { self.route = route }
 
     public func lines(from url: URL, headers: [String: String]) async throws -> AsyncThrowingStream<String, Error> {
+        try route.validate(url)
         var request = URLRequest(url: url)
         for (name, value) in headers {
             request.setValue(value, forHTTPHeaderField: name)
@@ -119,8 +121,8 @@ public struct URLSessionLineStream: PushStreamProvider {
         // The stream is the point: a body that URLSession compresses is held back until a block of it
         // is complete, and a push would arrive in a burst whenever the block filled.
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        let session = URLSession(configuration: .ephemeral)
-        let (bytes, response) = try await session.bytes(for: request)
+        let session = URLSession(configuration: route.configuration())
+        let (bytes, response) = try await session.bytes(for: request, delegate: RouteRedirects(route))
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw DashboardError(status: http.statusCode, detail: HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
         }

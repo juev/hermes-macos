@@ -21,17 +21,6 @@ jobs:
           xcodebuild -version
           swift --version
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: tailnet/go.mod
-          cache-dependency-path: tailnet/go.sum
-
-      # The node of the built-in tailnet is a Go framework, bound with gomobile and not committed:
-      # without this step the disk image would carry an app whose tailnet route says the node is not
-      # in the build, which is the one thing a release must not do.
-      - name: The tailnet node
-        run: scripts/build-tailnet.sh
-
       # Release, not Debug: from Xcode 16 a debug build keeps its code in a `Hermes.debug.dylib`
       # beside the stub executable, and that arrangement is not something to ship.
       - name: Build
@@ -60,7 +49,7 @@ jobs:
           # with "mapping process and mapped file (non-platform) have different Team IDs".
           codesign --force --deep --keychain build.keychain \
             --sign "$IDENTITY" build/Build/Products/Release/Hermes.app
-          codesign -dv --verbose=2 build/Build/Products/Debug/Hermes.app 2>&1 | head -8
+          codesign -dv --verbose=2 build/Build/Products/Release/Hermes.app 2>&1 | head -8
           echo "SIGNED_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
 
       - name: The app starts

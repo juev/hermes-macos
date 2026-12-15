@@ -21,8 +21,8 @@ public actor GatewaySession {
     private var transport: any SocketTransport
     private let firstPause: Duration
     private let maxPause: Duration
-    private var onEvent: (@Sendable (GatewayEvent) -> Void)?
-    private var onRequest: (@Sendable (ServerRequest) -> Void)?
+    private var onEvent: GatewayConnection.EventHandler?
+    private var onRequest: GatewayConnection.RequestHandler?
     private let onState: (@Sendable (State) -> Void)?
     private var onConnection: (@Sendable (Int) -> Void)?
 
@@ -33,8 +33,18 @@ public actor GatewaySession {
     /// How many connections became ready: a number that only grows, so a chat that starts listening
     /// late still learns a connection came and can join its session again on it.
     private var generation = 0
-    /// Set by `reconnect`: the next attempt is one this client asked for, not one the pause earned.
-    private var startingOver = false
+    private var attempt = UUID()
+    private var deadline: Task<Void, Never>?
+    private var probe: Task<Void, Never>?
+    private var capabilities: GatewayReady?
+    private let setupTimeout: Duration
+    private var staging: [String: PhotoStaging] = [:]
+    func photos(_ live: String) -> PhotoStaging {
+        if let stage = staging[live] { return stage }
+        let stage = PhotoStaging()
+        staging[live] = stage
+        return stage
+    }
 
     public init(
         endpoint: Endpoint,
@@ -42,8 +52,9 @@ public actor GatewaySession {
         transport: any SocketTransport = URLSessionSocketTransport(),
         firstPause: Duration = .seconds(1),
         maxPause: Duration = .seconds(30),
-        onEvent: (@Sendable (GatewayEvent) -> Void)? = nil,
-        onRequest: (@Sendable (ServerRequest) -> Void)? = nil,
+        setupTimeout: Duration = .seconds(10),
+        onEvent: GatewayConnection.EventHandler? = nil,
+        onRequest: GatewayConnection.RequestHandler? = nil,
         onState: (@Sendable (State) -> Void)? = nil
     ) {
         self.endpoint = endpoint
@@ -51,6 +62,7 @@ public actor GatewaySession {
         self.transport = transport
         self.firstPause = firstPause
         self.maxPause = maxPause
+        self.setupTimeout = setupTimeout
         self.onEvent = onEvent
         self.onRequest = onRequest
         self.onState = onState
@@ -60,8 +72,10 @@ public actor GatewaySession {
 
     /// Who hears that a connection became ready, with the number of that connection. A chat joins its
     /// session again on every one after the first, because the live id it held may be gone.
-    public func setConnectionHandler(_ handler: (@Sendable (Int) -> Void)?) {
+    @discardableResult
+    public func setConnectionHandler(_ handler: (@Sendable (Int) -> Void)?) -> Int {
         onConnection = handler
+        return generation
     }
 
     /// How many connections became ready so far.
@@ -70,8 +84,8 @@ public actor GatewaySession {
     /// Who hears about the events and the questions of the gateway. The chat takes them once it has
     /// joined a session; until then nothing is listening.
     public func setHandlers(
-        onEvent: (@Sendable (GatewayEvent) -> Void)?,
-        onRequest: (@Sendable (ServerRequest) -> Void)? = nil
+        onEvent: GatewayConnection.EventHandler?,
+        onRequest: GatewayConnection.RequestHandler? = nil
     ) {
         self.onEvent = onEvent
         self.onRequest = onRequest
@@ -81,13 +95,21 @@ public actor GatewaySession {
     public func start() {
         guard !wanted else { return }
         wanted = true
-        loop = Task { [weak self] in
-            await self?.run()
-        }
+        reconnect()
     }
 
     public func stop() {
         wanted = false
+        retire()
+        setState(.stopped)
+    }
+
+    private func retire() {
+        attempt = UUID()
+        deadline?.cancel()
+        probe?.cancel()
+        probe = nil
+        capabilities = nil
         loop?.cancel()
         loop = nil
         let open = connection
@@ -95,12 +117,11 @@ public actor GatewaySession {
         if open != nil {
             Task { await open?.close() }
         }
-        setState(.stopped)
     }
 
     /// Points the session at another route: the next attempt is made with [transport]. A `URLSession`
     /// keeps the proxy it was built with and cannot be re-aimed, so the transport is replaced rather
-    /// than shared when the tailnet route under the socket changes.
+    /// than shared when the route under the socket changes.
     public func setTransport(_ transport: any SocketTransport) {
         self.transport = transport
     }
@@ -109,14 +130,47 @@ public actor GatewaySession {
     /// without waiting out the pause the last failure earned.
     public func reconnect() {
         guard wanted else { return }
-        startingOver = true
-        let open = connection
-        connection = nil
-        if let open {
-            Task { await open.close() }
-        } else {
-            setState(.waiting)
+        retire()
+        schedule(after: .zero, pause: firstPause, refusals: 0)
+    }
+
+    public func networkChanged(available: Bool) {
+        guard wanted else { return }
+        if state == .waiting && available { reconnect(); return }
+        guard state == .ready, let current = connection, probe == nil else { return }
+        guard capabilities?.heartbeat == true else {
+            if available { reconnect() }
+            return
         }
+        probe = Task { [attempt] in
+            do { _ = try await current.call("gateway.ping", timeout: .seconds(5)) }
+            catch {
+                if self.attempt == attempt { reconnect() }
+                return
+            }
+            if self.attempt == attempt { probe = nil }
+        }
+    }
+
+    struct Binding: Sendable, Equatable {
+        let generation: Int
+        let canonical: Bool
+    }
+
+    func binding() async throws -> Binding {
+        let current = try await ready(timeout: .seconds(20))
+        guard connection === current, let capabilities else { throw GatewayError.notConnected }
+        return Binding(generation: generation, canonical: capabilities.sessionAuthority)
+    }
+
+    func call(on binding: Binding, _ method: String, params: [String: JSONValue] = [:],
+              timeout: Duration = .seconds(30)) async throws -> JSONValue {
+        guard generation == binding.generation, state == .ready, let current = connection else {
+            throw GatewayError.notConnected
+        }
+        let result = try await current.call(method, params: params, timeout: timeout)
+        guard connection === current else { throw GatewayError.closed }
+        return result
     }
 
     /// Calls a method on the connection under way. A chat opened while the socket is still coming up
@@ -147,95 +201,97 @@ public actor GatewaySession {
         }
     }
 
-    public func respond(to request: ServerRequest, result: JSONValue = .object([:])) async {
-        await connection?.respond(to: request, result: result)
+    func respond(on binding: Binding, to request: ServerRequest, result: JSONValue) async -> Bool {
+        guard generation == binding.generation, state == .ready, let connection else { return false }
+        return await connection.respond(to: request, result: result)
     }
 
-    public func refuse(_ request: ServerRequest, reason: String) async {
+    func refuse(_ request: ServerRequest, reason: String, on binding: Binding? = nil) async {
+        if let binding, binding.generation != generation || state != .ready { return }
         await connection?.refuse(request, reason: reason)
     }
 
     // MARK: - The loop
 
-    private func run() async {
-        var pause = firstPause
-        var refusals = 0
-        while wanted {
+    private func schedule(after delay: Duration, pause: Duration, refusals: Int) {
+        let id = attempt
+        setState(delay > .zero ? .waiting : .connecting)
+        loop = Task { [self] in
+            if delay > .zero { try? await Task.sleep(for: delay) }
+            guard wanted, id == attempt else { return }
             setState(.connecting)
+            deadline = Task {
+                try? await Task.sleep(for: setupTimeout)
+                guard !Task.isCancelled, id == attempt, state == .connecting else { return }
+                retry(pause, refusals: 0)
+            }
             do {
                 let ticket = try await credentials.socketTicket()
+                guard id == attempt else { return }
                 let connection = GatewayConnection(
                     url: endpoint.socketURL(ticket: ticket),
                     transport: transport,
                     onEvent: { [weak self] event in
                         guard let self else { return }
-                        Task { await self.handle(event) }
+                        await self.handle(event, from: id)
                     },
                     onRequest: { [weak self] request in
                         guard let self else { return }
-                        Task { await self.handle(request) }
+                        await self.handle(request, from: id)
                     }
                 )
                 self.connection = connection
-                try await connection.start()
+                let info = try await connection.start(timeout: setupTimeout)
+                guard id == attempt else { await connection.close(); return }
+                deadline?.cancel()
+                capabilities = info
                 setState(.ready)
                 generation += 1
                 onConnection?(generation)
-                pause = firstPause
-                refusals = 0
                 await connection.waitForEnd()
+                if id == attempt { retry(firstPause, refusals: 0) }
             } catch {
-                if !wanted { break }
+                guard id == attempt else { return }
+                var count = 0
                 if let gatewayError = error as? GatewayError, case .refused(let status) = gatewayError {
                     // A fresh ticket may fix one refusal; three in a row mean the sign-in is over.
-                    refusals += 1
-                    if refusals >= 3 {
+                    count = refusals + 1
+                    if count >= 3 {
                         wanted = false
+                        retire()
                         setState(.failed("The dashboard refused the socket (\(status)). The sign-in may be over."))
-                        await closeCurrent()
                         return
                     }
-                } else {
-                    refusals = 0
                 }
-                if error as? SessionError == .signInRequired {
+                if error as? SessionError == .signInRequired || (error as? DashboardError)?.needsSignIn == true {
                     // No attempt can succeed without a sign-in, and saying so beats a silent loop.
                     wanted = false
+                    retire()
                     setState(.failed("The sign-in is over. Sign in again to keep the connection."))
-                    await closeCurrent()
                     return
                 }
+                retry(pause, refusals: count)
             }
-
-            await closeCurrent()
-            guard wanted else { break }
-            // A socket this client asked to drop is not a failure: the next attempt goes at once
-            // instead of after the pause a broken connection would have earned.
-            if startingOver {
-                startingOver = false
-                pause = firstPause
-            }
-            setState(.waiting)
-            try? await Task.sleep(for: pause)
-            pause = min(pause * 2, maxPause)
         }
-        setState(.stopped)
     }
 
-    /// Drops the connection of the attempt that just ended. An attempt that failed before
-    /// `gateway.ready` would otherwise leave its socket and read loop behind while the next one runs.
-    private func closeCurrent() async {
-        let open = connection
-        connection = nil
-        await open?.close()
+    private func retry(_ pause: Duration, refusals: Int) {
+        retire()
+        schedule(after: pause, pause: min(pause * 2, maxPause), refusals: refusals)
     }
 
-    private func handle(_ event: GatewayEvent) {
-        onEvent?(event)
+    private func handle(_ event: GatewayEvent, from id: UUID) async {
+        guard id == attempt else { return }
+        if let live = event.sessionID, capabilities?.sessionAuthority == false {
+            await staging[live]?.boundary(event)
+        }
+        guard id == attempt else { return }
+        await onEvent?(event)
     }
 
-    private func handle(_ request: ServerRequest) {
-        onRequest?(request)
+    private func handle(_ request: ServerRequest, from id: UUID) async {
+        guard id == attempt else { return }
+        await onRequest?(request)
     }
 
     private func setState(_ next: State) {

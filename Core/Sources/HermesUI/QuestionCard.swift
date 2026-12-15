@@ -59,13 +59,17 @@ public struct QuestionCard: View {
             Image(systemName: icon)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.orange)
-            Text(title)
+            Text(LocalizedStringKey(title))
                 .font(.system(size: 12.5, weight: .semibold))
             Spacer(minLength: 0)
-            Button("Dismiss") { onCancel() }
-                .buttonStyle(.plain)
-                .font(Theme.Fonts.sessionMeta)
-                .foregroundStyle(.secondary)
+            switch question {
+            case .approval: EmptyView() // The server supplies all choices, including denial.
+            case .clarify, .secret:
+                Button("Dismiss") { onCancel() }
+                    .buttonStyle(.plain)
+                    .font(Theme.Fonts.sessionMeta)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -117,10 +121,10 @@ private struct ApprovalCardBody: View {
             HStack(spacing: 8) {
                 ForEach(approval.choices, id: \.self) { choice in
                     if choice == "deny" {
-                        Button(Approval.labels[choice] ?? choice.capitalized) { onChoice(choice) }
+                        Button(LocalizedStringKey(Approval.labels[choice] ?? choice.capitalized)) { onChoice(choice) }
                             .buttonStyle(.bordered)
                     } else {
-                        Button(Approval.labels[choice] ?? choice.capitalized) { onChoice(choice) }
+                        Button(LocalizedStringKey(Approval.labels[choice] ?? choice.capitalized)) { onChoice(choice) }
                             .buttonStyle(.borderedProminent)
                     }
                 }

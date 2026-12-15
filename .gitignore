@@ -17,5 +17,5 @@ Hermes.xcodeproj/
 Core/Tests/HermesCoreTests/Fixtures/**
 !Core/Tests/HermesCoreTests/Fixtures/.gitkeep
 
-# The tailnet node, bound from tailnet/ by scripts/build-tailnet.sh, never committed.
+# Local binary artifacts from older builds.
 Core/Artifacts/

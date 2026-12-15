@@ -12,6 +12,15 @@ public struct Endpoint: Sendable, Hashable {
         self.base = base
     }
 
+    public init?(serverLink: URL) {
+        guard serverLink.scheme == "org.evsyukov.hermes", serverLink.host == "add-server",
+              let pairs = URLComponents(url: serverLink, resolvingAgainstBaseURL: false)?.queryItems,
+              pairs.allSatisfy({ ["url", "name"].contains($0.name) || ($0.name == "route" && $0.value == "direct") }),
+              pairs.filter({ $0.name == "url" }).count == 1,
+              let address = pairs.first(where: { $0.name == "url" })?.value else { return nil }
+        self.init(address: address)
+    }
+
     /// Reads what a person types: a bare host gets `https://`, a trailing slash is dropped, and the
     /// path stays, since that is where a proxied dashboard lives.
     public init?(address: String) {
@@ -19,7 +28,8 @@ public struct Endpoint: Sendable, Hashable {
         guard !trimmed.isEmpty else { return nil }
         let withScheme = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
         guard var components = URLComponents(string: withScheme), components.host?.isEmpty == false else { return nil }
-        if components.scheme == nil { components.scheme = "https" }
+        guard ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
+              components.user == nil, components.password == nil else { return nil }
         while components.path.hasSuffix("/") {
             components.path.removeLast()
         }

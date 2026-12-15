@@ -18,8 +18,8 @@ public enum GatewayError: Error, Equatable {
 /// about approvals, pinging while the dashboard offers a heartbeat, and failing every call in flight
 /// when the connection ends rather than leaving the callers waiting.
 public actor GatewayConnection {
-    public typealias EventHandler = @Sendable (GatewayEvent) -> Void
-    public typealias RequestHandler = @Sendable (ServerRequest) -> Void
+    public typealias EventHandler = @Sendable (GatewayEvent) async -> Void
+    public typealias RequestHandler = @Sendable (ServerRequest) async -> Void
 
     private let url: URL
     private let transport: any SocketTransport
@@ -68,6 +68,7 @@ public actor GatewayConnection {
     public func start(timeout: Duration = .seconds(20)) async throws -> GatewayReady {
         guard !ended else { throw GatewayError.closed }
         let connection = try await transport.connect(to: url)
+        guard !ended, !Task.isCancelled else { connection.close(); throw GatewayError.closed }
         socket = connection
         // A slow handshake is not silence: the window counts from the moment the socket is up.
         lastFrame = .now
@@ -87,11 +88,13 @@ public actor GatewayConnection {
             }
         }
 
+        guard !ended else { throw GatewayError.closed }
         sessionAuthority = readiness.sessionAuthority
         // Without this the dashboard fails approvals at once instead of asking this client.
-        await transmit(
+        guard await transmit(
             RPCRequest(id: nextCallID(), method: "client.capabilities", params: ["server_requests": true]).frame
-        )
+        ) else { throw GatewayError.closed }
+        guard !ended else { throw GatewayError.closed }
         if readiness.heartbeat {
             startHeartbeat()
         }
@@ -116,7 +119,8 @@ public actor GatewayConnection {
         }
     }
 
-    public func respond(to request: ServerRequest, result: JSONValue = .object([:])) async {
+    @discardableResult
+    public func respond(to request: ServerRequest, result: JSONValue = .object([:])) async -> Bool {
         await transmit(Frame.answer(id: request.id, result: result))
     }
 
@@ -142,13 +146,17 @@ public actor GatewayConnection {
 
     // MARK: - Sending
 
-    private func transmit(_ frame: JSONValue, id: String? = nil) async {
+    @discardableResult
+    private func transmit(_ frame: JSONValue, id: String? = nil) async -> Bool {
         do {
-            guard let socket else { throw GatewayError.notConnected }
+            guard !ended, let socket else { throw GatewayError.notConnected }
+            if let id, pending[id] == nil { return false }
             let data = try frame.encoded()
             try await socket.send(String(decoding: data, as: UTF8.self))
+            return true
         } catch {
             if let id { fail(id, with: error) }
+            return false
         }
     }
 
@@ -185,10 +193,12 @@ public actor GatewayConnection {
                     readyWaiter?.resume(returning: readiness)
                     readyWaiter = nil
                 } else {
-                    onEvent?(event)
+                    // Finish dispatch before consuming the next frame. Independent Tasks
+                    // can reorder a START, its deltas and a terminal on the same socket.
+                    await onEvent?(event)
                 }
             case .request(let request):
-                onRequest?(request)
+                await onRequest?(request)
             case .result(let id, let value):
                 resolve(id, value: value)
             case .failure(let id, let error):
@@ -245,7 +255,7 @@ public actor GatewayConnection {
                 try? await Task.sleep(for: interval)
                 guard let self else { return }
                 // `docs/protocol.md` §5: 45 seconds without a frame is a lost connection. It has to
-                // be decided here rather than left to the transport — a userspace tailnet node keeps
+                // be decided here rather than left to the transport — a proxy may keep
                 // a connection whose path is gone open, and `receive` never returns.
                 guard await self.stillThere(after: silence) else { return }
                 // Sent, not waited for: the ping exists to make the gateway write something, and the

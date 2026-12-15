@@ -9,7 +9,8 @@ struct RestoringView: View {
     let address: String
 
     private var cached: [Sidebar.Section] {
-        guard let json = ChatCache.standard().read(ChatCache.sessionsName(server: address)) else { return [] }
+        let history = ChatCache.history(server: address, tokens: AppSecrets.vault.tokens(for: address))
+        guard let json = history.read(ChatCache.sessionsName(server: address)) else { return [] }
         return Sidebar.sections(SessionPage(json).sessions)
     }
 

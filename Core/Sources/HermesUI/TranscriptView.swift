@@ -1,9 +1,11 @@
 import HermesCore
+import AVFoundation
 import SwiftUI
 
 /// The history of one chat, drawn as turns: the person's messages and the agent's answers.
 public struct TranscriptView: View {
     public let items: [ChatItem]
+    private let history: ChatCache?
     /// Which chat this is: a different one starts at its end again.
     public let chatID: String?
     public let loadFile: (@MainActor (String) async throws -> Data)?
@@ -13,11 +15,13 @@ public struct TranscriptView: View {
     public init(
         items: [ChatItem],
         chatID: String? = nil,
+        history: ChatCache? = nil,
         loadFile: (@MainActor (String) async throws -> Data)? = nil,
         openFile: (@MainActor (String) -> Void)? = nil,
         onAskAgain: (@MainActor (UserBubble) -> Void)? = nil
     ) {
         self.items = items
+        self.history = history
         self.chatID = chatID
         self.loadFile = loadFile
         self.openFile = openFile
@@ -38,13 +42,25 @@ public struct TranscriptView: View {
             // Every chat opens at its end, and stays there while the wire fills it in: the cached
             // history arrives first and the dashboard's may be longer, so the end is asked for twice.
             .task(id: chatID) {
+                if let chatID, let key = history?.read(ChatCache.positionName(chatID))?.stringValue,
+                   items.contains(where: { $0.id == key }) {
+                    follow = TranscriptFollow(isFollowing: false)
+                    proxy.scrollTo(key, anchor: .top)
+                    return
+                }
                 follow.showEnd()
                 try? await Task.sleep(for: .milliseconds(30))
+                guard !Task.isCancelled, follow.isFollowing else { return }
                 scrollToEnd(proxy)
                 try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled, follow.isFollowing else { return }
                 // Unconditional: the measurement of a stack that has just changed can report the top
                 // as the end for a moment, and a chat that opens in the middle is what that costs.
                 scrollToEnd(proxy)
+            }
+            .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.1) { ids in
+                guard personScrolling, let chatID, let first = ids.first else { return }
+                history?.write(follow.isFollowing ? .null : .string(first), name: ChatCache.positionName(chatID))
             }
             .onChange(of: items) { old, new in
                 // What the person just wrote is theirs: it comes into view even from the middle of
@@ -102,6 +118,7 @@ public struct TranscriptView: View {
     /// No animation on purpose: a scroll in flight is a view that is neither where it was nor where
     /// it is going, and the frame it reports on the way is not a place the person chose.
     private func scrollToEnd(_ proxy: ScrollViewProxy) {
+        if let chatID, !follow.isFollowing { history?.write(.null, name: ChatCache.positionName(chatID)) }
         proxy.scrollTo(Self.bottomID, anchor: .bottom)
         follow.showEnd()
     }
@@ -143,7 +160,8 @@ public struct TranscriptContent: View {
     /// long to draw at once is lazy, and then it has been measured before the culling matters.
     @ViewBuilder
     private func stack(_ entries: [TranscriptDays.Entry]) -> some View {
-        let rows = ForEach(Array(entries.enumerated()), id: \.offset) { _, entry in
+        let rows = ForEach(entries, id: \.item.id) { entry in
+            VStack(alignment: .leading) {
                 if let day = entry.day {
                     DaySeparator(day: day)
                 }
@@ -155,11 +173,12 @@ public struct TranscriptContent: View {
                 case .cronReport(let report):
                     CronReportView(report: report)
                 }
+            }.id(entry.item.id)
         }
         if items.count > 400 {
-            LazyVStack(alignment: .leading, spacing: Theme.Metrics.turnSpacing) { rows }
+            LazyVStack(alignment: .leading, spacing: Theme.Metrics.turnSpacing) { rows }.scrollTargetLayout()
         } else {
-            VStack(alignment: .leading, spacing: Theme.Metrics.turnSpacing) { rows }
+            VStack(alignment: .leading, spacing: Theme.Metrics.turnSpacing) { rows }.scrollTargetLayout()
         }
     }
 }
@@ -352,6 +371,8 @@ struct AnswerView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .contextMenu {
             Button("Copy the answer") { Clipboard.copy(turn.text) }
+            ShareLink(item: turn.text)
+            Button("Read aloud / Stop") { Speech.toggle(turn.text) }
             if let reasoning = turn.reasoning { Button("Copy the reasoning") { Clipboard.copy(reasoning) } }
         }
     }
@@ -360,9 +381,18 @@ struct AnswerView: View {
 
 /// One line for everything a turn did on the way: how many calls, which of them, and whether it also
 /// thought out loud. Opening it gives the runs and the reasoning back, each as it was.
+@MainActor
+private enum Speech {
+    static let speaker = AVSpeechSynthesizer()
+    static func toggle(_ text: String) {
+        if speaker.isSpeaking { speaker.stopSpeaking(at: .immediate) }
+        else { speaker.speak(AVSpeechUtterance(string: PlainText.of(text))) }
+    }
+}
+
 struct WorkGroupView: View {
     let parts: [Part]
-    @State private var expanded = false
+    @State private var expanded = UserDefaults.standard.bool(forKey: "showWork")
 
     private var runs: [ToolRun] {
         parts.compactMap { part in

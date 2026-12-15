@@ -1,8 +1,8 @@
 import Foundation
 import HermesCore
 
-/// The client against the dashboard it was built for: reads the tokens from the standard input (the
-/// script asks the Keychain for them), then makes the calls the window makes, in the order it makes
+/// The client against the dashboard it was built for: reads the tokens from the vault or stdin,
+/// then makes the calls the window makes, in the order it makes
 /// them, and says what came back. Every line that starts with `ok` passed; `FAIL` stops the run with
 /// a non-zero exit code.
 
@@ -12,28 +12,18 @@ setvbuf(stdout, nil, _IOLBF, 0)
 let input = FileHandle.standardInput.readDataToEndOfFile()
 let raw = String(decoding: input, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
 
-struct StoredTokens: Decodable {
-    let accessToken: String
-    let refreshToken: String
-    let expiresAt: Int64
-    let provider: String
-    let userID: String
-}
-
-guard !raw.isEmpty else {
-    FileHandle.standardError.write(Data("no tokens on stdin: run scripts/smoke.sh\n".utf8))
-    exit(2)
-}
-guard let tokens = try? JSONDecoder().decode(StoredTokens.self, from: Data(raw.utf8)) else {
-    FileHandle.standardError.write(Data("stdin is not a token object\n".utf8))
-    exit(2)
-}
-
-let address = ProcessInfo.processInfo.environment["HERMES_SERVER"] ?? "https://hermes.evsyukov.org"
+let address = ProcessInfo.processInfo.environment["HERMES_SERVER"] ?? ""
 guard let endpoint = Endpoint(address: address) else {
     FileHandle.standardError.write(Data("HERMES_SERVER is not an address: \(address)\n".utf8))
     exit(2)
 }
+
+guard let route = NetworkRoute(url: ProcessInfo.processInfo.environment["HERMES_ROUTE"] ?? "") else {
+    print("Set HERMES_ROUTE to system, http://host:port or socks5://host:port")
+    exit(2)
+}
+let tokens = raw.isEmpty ? KeychainVault(interactive: false).tokens(for: endpoint.base.absoluteString)
+                         : try? JSONDecoder().decode(Tokens.self, from: input)
 
 /// The tally, shared with the task that makes the calls.
 final class Reporter: @unchecked Sendable {
@@ -64,16 +54,10 @@ let semaphore = DispatchSemaphore(value: 0)
 // Detached on purpose: the top level of a Swift 6 main.swift runs on the main actor, and the main
 // thread below waits on the semaphore — a task of that actor would wait for a thread nobody frees.
 Task.detached {
-    let client = DashboardClient(endpoint: endpoint)
-    let session = DashboardSession(endpoint: endpoint)
+    let client = DashboardClient(endpoint: endpoint, transport: URLSessionTransport(route: route))
+    let session = DashboardSession(endpoint: endpoint, route: route)
     do {
-        try await session.adopt(Tokens(
-            accessToken: tokens.accessToken,
-            refreshToken: tokens.refreshToken,
-            expiresAt: tokens.expiresAt,
-            provider: tokens.provider,
-            userID: tokens.userID
-        ))
+        try await session.adopt(tokens)
     } catch {
         reporter.report(false, "the tokens are readable", "\(error)")
         semaphore.signal()
@@ -84,8 +68,18 @@ Task.detached {
     do {
         let status = try await client.status()
         reporter.report(status.version != nil, "status", "v\(status.version ?? "-"), auth \(status.authRequired ? "required" : "open"), flows \(status.authFlows)")
+        if status.authRequired && tokens == nil {
+            reporter.report(false, "authentication", "No readable tokens. Sign in or grant the live check access to the vault.")
+            semaphore.signal()
+            return
+        }
+        if status.authRequired {
+            guard let token = try await session.accessToken(), !token.isEmpty else { throw SessionError.signInRequired }
+        }
     } catch {
-        reporter.report(false, "status", "\(error)")
+        reporter.report(false, "status or authentication", "\(error)")
+        semaphore.signal()
+        return
     }
 
     // 2. The sidebar's list.
@@ -155,8 +149,7 @@ Task.detached {
     }
     if let delivered {
         do {
-            let token = try await session.accessToken()
-            let data = try await FileDownload(endpoint: endpoint).data(path: delivered, token: token)
+            let data = try await session.download(delivered)
             reporter.report(!data.isEmpty, "download", "\(data.count) bytes of …\(delivered.suffix(40))")
         } catch {
             reporter.report(false, "download", "\(error)")
@@ -167,13 +160,10 @@ Task.detached {
 
     // 6. The socket: a ticket, the handshake, and the ready event.
     do {
-        guard let token = try await session.accessToken() else {
-            throw ChatError.notConnected
-        }
-        let ticket = try await client.socketTicket(token: token)
-        reporter.report(!ticket.isEmpty, "ws ticket", "\(ticket.count) characters")
+        let ticket = try await session.socketTicket()
+        reporter.report(true, "ws ticket", ticket == nil ? "not required" : "received")
 
-        let connection = GatewayConnection(url: endpoint.socketURL(ticket: ticket), transport: URLSessionSocketTransport())
+        let connection = GatewayConnection(url: endpoint.socketURL(ticket: ticket), transport: URLSessionSocketTransport(route: route))
         let ready = try await connection.start(timeout: .seconds(20))
         reporter.report(true, "gateway ready", "epoch \(ready.replayEpoch ?? "-"), authority \(ready.sessionAuthority), heartbeat \(ready.heartbeat)")
         await connection.close()
@@ -188,7 +178,7 @@ Task.detached {
             let gatewaySession = GatewaySession(
                 endpoint: endpoint,
                 credentials: session,
-                transport: URLSessionSocketTransport()
+                transport: URLSessionSocketTransport(route: route)
             )
             await gatewaySession.start()
             // Through the hub, as the window does it: that is the path that feeds the open chat.
