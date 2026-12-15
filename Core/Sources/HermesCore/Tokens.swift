@@ -10,6 +10,9 @@ public struct Tokens: Sendable, Equatable, Codable {
     public let expiresAt: Int64
     public let provider: String
     public let userID: String
+    // Older dashboards omit user_id. Keep a local identity through refresh, never
+    // across a new sign-in. Optional so older Keychain items still decode.
+    private(set) var historyID: String?
 
     public init(accessToken: String, refreshToken: String = "", expiresAt: Int64 = 0, provider: String = "", userID: String = "") {
         self.accessToken = accessToken
@@ -50,6 +53,9 @@ extension Tokens {
             provider: provider.isEmpty ? previous?.provider ?? "" : provider,
             userID: userID.isEmpty ? previous?.userID ?? "" : userID
         )
+        if self.userID.isEmpty, let previous {
+            historyID = previous.historyID ?? ChatCache.digest(previous.accessToken)
+        }
     }
 }
 

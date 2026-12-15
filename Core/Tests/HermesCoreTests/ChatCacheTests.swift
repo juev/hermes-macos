@@ -19,6 +19,27 @@ struct ChatCacheTests {
         #expect(read == payload)
     }
 
+    @Test func profileIsolationAndDelayedWrites() throws {
+        let base = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: base) }
+        func profile(_ host: String, _ id: String) -> ChatCache {
+            .history(server: host, tokens: Tokens(accessToken: "fixture", userID: id), base: base)
+        }
+        let first = profile("one", "a")
+        let name = ChatCache.transcriptName(chat: "same")
+        first.write("private", name: name)
+        first.write("shorter", name: name, ifMissing: true)
+        #expect(profile("one", "a").read(name) == "private")
+        #expect(profile("one", "b").read(name) == nil)
+        #expect(profile("two", "a").read(name) == nil)
+        try first.forget("same")
+        first.write("late prefetch", name: name)
+        #expect(profile("one", "a").read(name) == nil)
+        try first.erase()
+        first.write("late draft", name: ChatCache.draftName(nil))
+        #expect(profile("one", "a").read(ChatCache.draftName(nil)) == nil)
+    }
+
     @Test("Nothing there reads as nothing, not as an error")
     func missing() async throws {
         let cache = ChatCache(root: temporaryRoot())

@@ -3,6 +3,12 @@ import Foundation
 /// The chats of a dashboard, split the way a sidebar reads them: pinned first, then today, yesterday,
 /// the last week and the last month, then by the month of this year, then by year.
 public enum Sidebar {
+    public static func cronKey(_ chat: SessionSummary) -> String? {
+        guard chat.source == "cron" else { return nil }
+        if let match = chat.title.wholeMatch(of: #/(.+) · \p{L}{3} \d{1,2} \d{2}:\d{2}/#) { return String(match.1) }
+        if let match = chat.title.wholeMatch(of: #/cron ([a-fA-F0-9]{6,})(?: \S+)?/#) { return "cron \(match.1)" }
+        return nil
+    }
     public enum Group: Sendable, Equatable, Hashable {
         case pinned
         case today

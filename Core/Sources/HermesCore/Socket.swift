@@ -16,9 +16,11 @@ public protocol SocketTransport: Sendable {
 /// one-time ticket in the address, not as a session cookie.
 public final class URLSessionSocketTransport: SocketTransport, @unchecked Sendable {
     private let session: URLSession
+    private let redirects: RouteRedirects
 
-    public init(timeout: TimeInterval = 30, proxy: TailnetProxy? = nil) {
-        let configuration = URLSessionConfiguration.ephemeral
+    public init(timeout: TimeInterval = 30, route: NetworkRoute = .system) {
+        redirects = RouteRedirects(route)
+        let configuration = route.configuration()
         // A socket is quiet for long stretches by nature: half a minute without a frame is a tool
         // call, not a broken connection. `timeoutIntervalForRequest` is URLSession's "wait for
         // additional data" timer, and on a web socket task it ends the task, so it stays far above
@@ -27,17 +29,13 @@ public final class URLSessionSocketTransport: SocketTransport, @unchecked Sendab
         configuration.timeoutIntervalForResource = .greatestFiniteMagnitude
         configuration.httpCookieStorage = nil
         configuration.urlCache = nil
-        // The socket of a dashboard on the built-in tailnet is carried by the node's proxy too: a
-        // `wss` address goes over the same CONNECT the rest of the session uses.
-        configuration.connectionProxyDictionary = proxy?.settings
         session = URLSession(configuration: configuration)
     }
 
-    /// The proxy this session opens its sockets through, for a test that checks the wiring.
-    var proxySettings: [AnyHashable: Any]? { session.configuration.connectionProxyDictionary }
-
     public func connect(to url: URL) async throws -> any SocketConnection {
+        try redirects.route.validate(url)
         let task = session.webSocketTask(with: url)
+        task.delegate = redirects
         task.resume()
         return URLSessionSocketConnection(task: task)
     }

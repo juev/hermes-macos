@@ -108,6 +108,11 @@ public struct GatewayEvent: Sendable, Equatable {
     public let type: String
     public let sessionID: String?
     public let seq: Int64?
+    public let admission: String?
+    public let execution: Int?
+    public var queuedCancellation: Bool {
+        type == "message.complete" && admission != nil && execution == nil && payload["outcome"]?.stringValue == "cancelled"
+    }
     public let payload: [String: JSONValue]
 
     public init(params: [String: JSONValue]) {
@@ -115,6 +120,8 @@ public struct GatewayEvent: Sendable, Equatable {
         sessionID = params["session_id"]?.scalarString
         seq = params["seq"]?.int64Value
         payload = params["payload"]?.objectValue ?? [:]
+        admission = params["admission_id"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+        execution = params["execution_generation"]?.intValue ?? payload["execution_generation"]?.intValue
     }
 }
 

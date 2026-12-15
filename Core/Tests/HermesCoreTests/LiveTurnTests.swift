@@ -95,6 +95,19 @@ struct LiveTurnTests {
         #expect(turn(items)?.text == "quick note")
     }
 
+    @Test func notificationUsesOnlyTheAnswer() throws {
+        var items = LiveTurn.apply(event("message.start", [:]), to: [])
+        items = LiveTurn.apply(event("message.interim", ["text":"Checking"]), to: items)
+        items = LiveTurn.apply(event("message.delta", ["text":"partial"]), to: items)
+        items = LiveTurn.apply(event("message.complete", ["text":"Done"]), to: items)
+        let reply = try #require(turn(items))
+        #expect(reply.text == "Checking\n\nDone")
+        #expect(reply.answer == "Done")
+        let next = LiveTurn.apply(event("message.interim", ["text":"Thinking"]), to: items)
+        let silent = LiveTurn.apply(event("message.complete", ["text":"[SILENT]"]), to: next)
+        #expect(turn(silent)?.answer == "")
+    }
+
     @Test("A failed turn keeps its reason")
     func failed() {
         let keys = Counter()

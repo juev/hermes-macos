@@ -1,229 +1,126 @@
 import HermesCore
 import SwiftUI
 
-/// The first screen of a new install: the address of a dashboard, then the sign-in it asks for.
-/// Everything is checked before it goes over the network, so a typo costs a moment rather than a
-/// browser sign-in that fails at the end.
 struct ConnectView: View {
     @Bindable var model: ConnectionModel
-    @FocusState private var addressFocused: Bool
+    @State private var offline = false
+    @State private var removing = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header
-            form
-                .padding(.top, 28)
-            Spacer(minLength: 24)
-            footer
-        }
-        .padding(.horizontal, 44)
-        .padding(.vertical, 40)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onAppear { addressFocused = true }
-    }
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Hermes")
-                .font(.system(size: 30, weight: .semibold, design: .rounded))
-                .tracking(-0.5)
-            Text("A client for the dashboard of your Hermes Agent.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var form: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Server address")
-                .font(.subheadline.weight(.medium))
-            TextField("hermes.example.test:8443", text: $model.address)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(.body, design: .monospaced))
-                .focused($addressFocused)
-                .frame(maxWidth: 380)
+        Form {
+            Section("Dashboard") {
+                TextField("Server address", text: $model.address, prompt: Text("https://hermes.example.org"))
+                    .onSubmit { if !model.isBusy { model.connect() } }
+                if !model.servers.isEmpty {
+                    Menu("Saved servers") {
+                        ForEach(model.servers, id: \.self) { server in
+                            Button(server) { model.address = server }
+                        }
+                    }
+                    if let endpoint = model.endpoint, model.servers.contains(endpoint.base.absoluteString) {
+                        Button("Read saved chats") { model.cancel(); offline = true }
+                        Button("Remove server…", role: .destructive) { removing = true }
+                            .confirmationDialog("Remove this server, its sign-in and saved history?", isPresented: $removing) {
+                                Button("Remove", role: .destructive) { model.signOut(remove: true) }
+                            }
+                    }
+                }
+            }.disabled(model.isBusy)
+            RouteForm(model: model)
                 .disabled(model.isBusy)
-                .onSubmit { model.connect() }
-
-            hint
-                .frame(height: 34, alignment: .topLeading)
-
-            tailnetRoute
-
-            HStack(spacing: 12) {
-                Button(model.isBusy ? "Connecting…" : "Connect") { model.connect() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!model.canConnect)
-
+            Section {
+                switch model.phase {
+                case .failed(let reason): Text(reason).foregroundStyle(.red)
+                case .waitingForBrowser: Text("Finish signing in in your browser.")
+                case .checking: ProgressView("Checking the dashboard…")
+                default: EmptyView()
+                }
                 if model.isBusy {
-                    ProgressView()
-                        .controlSize(.small)
-                    Button("Cancel", role: .cancel) { model.cancel() }
-                        .buttonStyle(.link)
-                }
-            }
-            .padding(.top, 2)
-        }
-    }
-
-    @ViewBuilder
-    private var hint: some View {
-        switch model.phase {
-        case .idle:
-            VStack(alignment: .leading, spacing: 4) {
-                if model.address.isEmpty {
-                    Text("A bare host name gets https. A dashboard on the tailnet answers on its MagicDNS name.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else if let endpoint = model.endpoint {
-                    Text(endpoint.base.absoluteString)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
+                    Button("Cancel") { model.cancel() }
                 } else {
-                    Text("That is not an address.")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-            }
-        case .checking:
-            Text("Asking the dashboard what it needs…")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        case .joiningTailnet:
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Joining the tailnet before asking the dashboard…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text(model.tailnet.status.summary)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                if case .needsLogin = model.tailnet.phase {
-                    Button("Open the sign-in page") { model.tailnet.openLoginPage() }
-                        .buttonStyle(.link)
-                        .font(.caption)
-                }
-            }
-        case .waitingForBrowser:
-            Text("Finish signing in in your browser. The dashboard needs to confirm who you are.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        case .connected(let status):
-            VStack(alignment: .leading, spacing: 4) {
-                Label {
-                    Text(verbatim: "Connected to \(model.endpoint?.base.host ?? "the dashboard")" + (status.version.map { " · v\($0)" } ?? ""))
-                } icon: {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                }
-                .font(.caption)
-                Text(gatewayText)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-        case .failed(let message):
-            VStack(alignment: .leading, spacing: 6) {
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-                if model.needsTailscale {
-                    Button("Open Tailscale") { model.openTailscale() }
-                        .buttonStyle(.link)
-                        .font(.caption)
-                }
-                if case .needsLogin = model.tailnet.phase {
-                    Button("Open the sign-in page") { model.tailnet.openLoginPage() }
-                        .buttonStyle(.link)
-                        .font(.caption)
+                    Button("Connect") { model.connect() }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(model.endpoint == nil || model.route == nil)
                 }
             }
         }
-    }
-
-    /// The route onto a tailnet this app joins itself. It belongs on this screen rather than behind
-    /// Settings: the dashboard that needs it is the one that would open the window Settings lives in.
-    private var tailnetRoute: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Divider()
-                .frame(maxWidth: 380)
-                .padding(.vertical, 2)
-            Toggle("Reach the dashboard through the built-in tailnet", isOn: Binding(
-                get: { model.tailnet.isEnabled },
-                set: { model.tailnet.setEnabled($0) }
-            ))
-            .toggleStyle(.checkbox)
-            .font(.caption)
-            .disabled(model.isBusy || (!model.tailnet.isAvailable && !model.tailnet.isEnabled))
-
-            if model.tailnet.isEnabled {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("control server — a Headscale instance, or empty for Tailscale")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    TextField("https://headscale.example.org", text: Binding(
-                        get: { model.tailnet.settings.controlURL },
-                        set: { model.tailnet.setControlURL($0) }
-                    ))
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(.caption, design: .monospaced))
-                    .frame(maxWidth: 380)
-                    .disabled(model.isBusy)
-                }
-                tailnetState
-            }
-
-            if !model.tailnet.isAvailable {
-                Text("This build carries no tailnet node: Settings → Tailnet says how to build one.")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
+        .formStyle(.grouped)
+        .sheet(isPresented: $offline) {
+            if let server = model.endpoint?.base.absoluteString {
+                OfflineChats(server: server, cache: ChatCache.history(server: server, tokens: AppSecrets.vault.tokens(for: server)))
             }
         }
-    }
-
-    /// Where the node stands, and the one button that moves it along.
-    private var tailnetState: some View {
-        HStack(spacing: 10) {
-            Text(model.tailnet.status.summary)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if case .needsLogin = model.tailnet.phase {
-                Button("Open the sign-in page") { model.tailnet.openLoginPage() }
-                    .buttonStyle(.link)
-                    .font(.caption2)
-            }
-            if model.tailnet.isRunning {
-                Button("Leave") { model.tailnet.leave() }
-                    .buttonStyle(.link)
-                    .font(.caption2)
-            } else {
-                Button("Join now") { Task { try? await model.tailnet.bringUp() } }
-                    .buttonStyle(.link)
-                    .font(.caption2)
-                    .disabled(model.isBusy || !model.tailnet.isAvailable)
-            }
-            Spacer(minLength: 0)
-        }
-    }
-
-    private var gatewayText: String {
-        switch model.gateway {
-        case .idle, .connecting: return "Opening the socket…"
-        case .ready: return "The socket is ready."
-        case .waiting: return "The socket dropped. Trying again…"
-        case .failed(let reason): return reason
-        case .stopped: return "The socket is closed."
-        }
-    }
-
-    private var footer: some View {
-        Text("The address stays on this Mac. The tokens are kept in your keychain.")
-            .font(.caption2)
-            .foregroundStyle(.tertiary)
+        .frame(maxWidth: 620)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
-#Preview {
-    ConnectView(model: ConnectionModel())
+private struct OfflineChats: View {
+    let server: String
+    let cache: ChatCache
+    @State private var selected: String?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let rows = SessionPage(cache.read(ChatCache.sessionsName(server: server)) ?? .null).sessions
+        NavigationSplitView {
+            List(rows, selection: $selected) { Text($0.label).tag($0.id) }
+        } detail: {
+            if let selected, let payload = cache.read(ChatCache.transcriptName(chat: selected)) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 16) {
+                        ForEach(Transcript.items(from: StoredMessage.page(payload))) { item in
+                            switch item {
+                            case .assistant(let reply): Text(verbatim: reply.text)
+                            case .user(let user): Text(verbatim: user.text).bold()
+                            case .cronReport(let report): Text(verbatim: report.text)
+                            }
+                        }
+                    }.textSelection(.enabled).padding()
+                }
+            } else { Text("Select a saved chat") }
+        }
+        .toolbar { Button("Done") { dismiss() } }
+        .frame(width: 780, height: 510)
+    }
+}
+
+struct RouteForm: View {
+    @Bindable var model: ConnectionModel
+    @State private var testing = false
+    @State private var result: String?
+
+    var body: some View {
+        Section("Network") {
+            Picker("Connection", selection: $model.mode) {
+                if model.mode == nil { Text("Choose a route").tag(NetworkRoute.Mode?.none) }
+                ForEach(NetworkRoute.Mode.allCases, id: \.self) { Text(LocalizedStringKey($0.rawValue)).tag(Optional($0)) }
+            }
+            if model.mode == nil {
+                Text("The previous route is unavailable. Choose how to reach this dashboard before connecting.")
+            } else if model.mode != .system {
+                TextField("Proxy host", text: $model.host)
+                TextField("Port", text: $model.port)
+                Text("Browser sign-in uses your browser’s network settings.").font(.caption)
+            }
+            Button("Test Connection") {
+                guard let route = model.route, let endpoint = model.endpoint else { return }
+                testing = true
+                result = nil
+                Task {
+                    defer { testing = false }
+                    let tokens = AppSecrets.vault.tokens(for: endpoint.base.absoluteString)
+                    let report: String
+                    do { report = try await route.test(endpoint, tokens: tokens) }
+                    catch { report = ErrorMessage.of(error) }
+                    if endpoint == model.endpoint && route == model.route { result = report }
+                }
+            }
+            .disabled(testing || model.route == nil || model.endpoint == nil)
+            .onChange(of: model.route) { result = nil }
+            .onChange(of: model.address) { result = nil }
+            if testing { ProgressView().controlSize(.small) }
+            if let result { Text(result).textSelection(.enabled) }
+        }
+    }
 }

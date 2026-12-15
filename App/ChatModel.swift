@@ -14,28 +14,41 @@ final class ChatModel {
         case failed(String)
     }
 
-    private let session: DashboardSession
-    private let gateway: GatewaySession
+    let session: DashboardSession
+    let gateway: GatewaySession
+    var showModels = false
+    var confirmRestart = false
+    var commandOutput: String?
+    var cards: [Subagent] = []
+    var previewURL: URL?
+    var visible = true {
+        didSet { if visible { flushDeltas() } }
+    }
+    @ObservationIgnored private var hiddenDeltas: [GatewayEvent] = []
+    private var inbox = ReplyInbox()
+    private var checkedActivity: [String: Date] = [:]
+    private var checkingActivity = false
+    private var banners: [ObjectIdentifier: [String: String]] = [:]
     private let hub: ChatHub
     /// The push of this dashboard, with the topic and keys it needs.
     let push: PushModel
     private var chat: ChatSession?
-    private struct FollowUp {
-        let text: String
-        let files: [AttachmentDraft]
-        var preview: String { text.isEmpty ? files.map(\.name).joined(separator: ", ") : text }
-    }
     private enum QueueKey: Hashable { case stored(String), draft(UUID) }
     private var draftQueueID = UUID()
     private var draftStoredID: String?
-    private var followUps: [QueueKey: [FollowUp]] = [:]
-    private var unconfirmed: [QueueKey: [FollowUp]] = [:]
-    private var idleForQueue = false
+    private var deliveries: [QueueKey: Deliveries] = [:]
+    private var savedDrafts: [QueueKey: (String, [AttachmentDraft])] = [:]
     private var submitting: Set<QueueKey> = []
     private var stopping: Set<QueueKey> = []
     private var queueKey: QueueKey { (selection ?? draftStoredID).map(QueueKey.stored) ?? .draft(draftQueueID) }
-    var queuedMessages: [String] { (followUps[queueKey] ?? []).map(\.preview) }
-    var unconfirmedMessages: [String] { (unconfirmed[queueKey] ?? []).map(\.preview) }
+    var pendingRows: [Deliveries.Row] { deliveries[queueKey]?.rows ?? [] }
+    private var needsWatcher: Bool { running || deliveries[queueKey]?.hasQueuedMessages == true }
+    private var pickedProvider: String?
+    private var waitingQuestions: [AgentQuestion] = []
+    private var backfill: Task<Void, Never>?
+    private var opening = UUID()
+    private var draftWrite: Task<Void, Never>?
+    private var unsavedFiles: [AttachmentDraft] = []
 
     private(set) var sessions: [SessionSummary] = []
     private(set) var sessionsState: Loading = .loading
@@ -53,7 +66,7 @@ final class ChatModel {
     private var questionOwners: [String: ChatSession] = [:]
     private let pins = LocalPins()
     /// What was read before, so a launch paints before the dashboard answers.
-    private let cache = ChatCache.standard()
+    let cache: ChatCache
     private var prefetchTask: Task<Void, Never>?
 
     /// What the person typed into the search field; an empty one shows the chats again.
@@ -100,6 +113,11 @@ final class ChatModel {
 
     /// True while the sidebar shows the archive instead of the chats.
     private(set) var showingArchive = false
+    private(set) var showingCron = false
+    private(set) var hasMore = false
+    private var listCount = 50
+    private var listRequest = UUID()
+    private var listKind: DashboardSession.ListKind { showingArchive ? .archive : showingCron ? .cron : .chats }
 
     /// The chats split for the sidebar, with the pins this Mac keeps.
     var sections: [Sidebar.Section] {
@@ -110,11 +128,12 @@ final class ChatModel {
         !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    init(session: DashboardSession, gateway: GatewaySession, hub: ChatHub) {
+    init(session: DashboardSession, gateway: GatewaySession, hub: ChatHub, history: ChatCache) {
+        cache = history
         self.session = session
         self.gateway = gateway
         self.hub = hub
-        self.push = PushModel(session: session)
+        self.push = PushModel(session: session, profile: history.rootDirectory.lastPathComponent)
         // A push means a turn ended somewhere else — a chat made on a phone is not an event this
         // window receives, so the list is read again and the banner says what arrived.
         self.push.onPush = { [weak self] push in
@@ -122,44 +141,61 @@ final class ChatModel {
             Task { @MainActor in
                 await self.refreshSessions()
             }
-            TurnNotifier.shared.pushArrived(push, aboutTheOpenChat: push.sessionID == self.selection)
+            if let id = push.sessionID {
+                self.notify(id, label: push.job ?? push.platform ?? "Hermes", answer: push.preview, source: .push)
+            } else { TurnNotifier.shared.pushArrived(push) }
         }
-        // The socket comes back after a drop: what the window missed is not among the events it saw,
-        // so the chat is read again and joined again instead of drawing into a transcript with a hole.
-        Task { [hub] in
-            await hub.setConnectionHandler { [weak self] in
-                Task { @MainActor in await self?.socketCameBack() }
-            }
+    }
+
+    // SwiftUI can construct and discard a State initializer on every redraw. Only install
+    // the handler on the instance that actually owns the screen.
+    func start() async {
+        await hub.setConnectionHandler { [weak self] in
+            Task { @MainActor in await self?.socketCameBack() }
         }
+        await load()
     }
 
     /// The socket came back. The live session the window was joined to may have gone with the
     /// connection — a dashboard that restarted mints a new one — and the part of the answer that
     /// streamed while nothing was listening is in the history, not in the events this window saw.
     private func socketCameBack() async {
+        let generation = await gateway.currentGeneration()
         // A chat left while its turn runs joins again too: its banner is the one thing a turn that
         // ends in the background produces.
         let watching = watched
         for (storedID, chat) in watching {
-            guard let joined = try? await chat.rejoin() else { continue }
-            if !joined.running {
+            guard await chat.needsRejoin(on: generation), watched[storedID] === chat else { continue }
+            withdrawBanners(for: chat)
+            guard let joined = try? await chat.rejoin(),
+                  watched[storedID] === chat else { continue }
+            var background: [ChatItem] = []
+            deliveries[.stored(storedID), default: Deliveries()].restore(joined.pending, live: joined.liveID, items: &background)
+            if !joined.running && deliveries[.stored(storedID)]?.hasQueuedMessages != true {
                 watched[storedID] = nil
                 await chat.leave()
             }
         }
 
-        guard let selection = selection ?? draftStoredID, let chat, !isDraft || running || !queuedMessages.isEmpty else { return }
+        guard let selection = selection ?? draftStoredID, let chat,
+              await chat.needsRejoin(on: generation), self.chat === chat else { return }
+        hiddenDeltas.removeAll()
+        withdrawBanners(for: chat)
+        question = nil
+        waitingQuestions = []
         let wasRunning = running
         if let payload = try? await session.messagesPayload(sessionID: selection) {
-            cache.write(payload, name: ChatCache.transcriptName(chat: selection))
-            guard self.chat === chat, (self.selection ?? draftStoredID) == selection else { return }
-            items = Transcript.items(from: StoredMessage.page(payload))
+            guard await gateway.currentGeneration() == generation, self.chat === chat,
+                  (self.selection ?? draftStoredID) == selection else { return }
+            showHistory(payload, id: selection)
             transcriptState = .ready
         }
-        guard let joined = try? await chat.rejoin() else { return }
+        guard await gateway.currentGeneration() == generation, self.chat === chat,
+              let joined = try? await chat.rejoin() else { return }
         guard self.chat === chat, (self.selection ?? draftStoredID) == selection else { return }
+        sendError = nil
         running = joined.running
-        idleForQueue = !joined.running
+        deliveries[queueKey, default: Deliveries()].restore(joined.pending, live: joined.liveID, items: &items)
         if joined.running {
             items = LiveTurn.resume(items, streamed: joined.streamed)
         } else if wasRunning {
@@ -167,11 +203,29 @@ final class ChatModel {
             // still open on screen is closed rather than left streaming for good.
             items = LiveTurn.close(items, interrupted: false)
         }
-        await drainFollowUps()
     }
 
     /// What the person is writing.
-    var draft = ""
+    var draft = "" {
+        didSet {
+            draftWrite?.cancel()
+            guard hasOpenChat else { return }
+            let name = ChatCache.draftName(selection ?? draftStoredID)
+            draftWrite = Task { [cache, draft] in
+                if !draft.isEmpty { try? await Task.sleep(for: .milliseconds(300)) }
+                guard !Task.isCancelled else { return }
+                cache.write(.string(draft), name: name)
+            }
+        }
+    }
+
+    func saveDraft() {
+        guard hasOpenChat else { return }
+        draftWrite?.cancel()
+        cache.write(.string(draft), name: ChatCache.draftName(selection ?? draftStoredID))
+        if selection == nil && draftStoredID == nil { unsavedFiles = drafts }
+        else { savedDrafts[queueKey] = (draft, drafts) }
+    }
     /// Files picked for the message under it.
     private(set) var drafts: [AttachmentDraft] = []
     /// True while a turn runs in the open chat.
@@ -194,18 +248,18 @@ final class ChatModel {
         await push.restoreIfEnabled()
 
         // What the last launch read, painted at once; the dashboard's answer replaces it when it comes.
-        if sessions.isEmpty, let cached = cache.read(ChatCache.sessionsName(server: server)) {
+        if listKind == .chats, sessions.isEmpty, let cached = cache.read(ChatCache.sessionsName(server: server)) {
             take(SessionPage(cached))
             if sessionsState != .ready { sessionsState = .ready }
         }
         if sessions.isEmpty { sessionsState = .loading }
 
+        let request = UUID()
+        listRequest = request
         do {
-            let payload = try await session.sessionsPayload(archived: showingArchive ? .only : .exclude)
-            cache.write(payload, name: ChatCache.sessionsName(server: server))
-            take(SessionPage(payload))
+            guard try await readList(request) else { return }
             sessionsState = .ready
-            if selection == nil, let first = sessions.first {
+            if selection == nil, !isDraft, let first = sessions.first {
                 await open(first.id)
             }
             // Read here as well as by the menu: a read that failed at launch would leave nothing to
@@ -213,6 +267,7 @@ final class ChatModel {
             await loadModels()
             prefetch()
         } catch {
+            guard request == listRequest, !Task.isCancelled else { return }
             // A list that was already painted stays: a refresh that fails is not a blank window.
             if sessions.isEmpty {
                 sessionsState = .failed(ErrorMessage.of(error))
@@ -222,21 +277,39 @@ final class ChatModel {
         }
     }
 
+    private func readList(_ request: UUID) async throws -> Bool {
+        let payload = try await session.sidebar(listKind, count: listCount)
+        guard request == listRequest, !Task.isCancelled else { return false }
+        if listKind == .chats { cache.write(payload, name: ChatCache.sessionsName(server: server)) }
+        hasMore = payload["has_more"] == true
+        take(SessionPage(payload))
+        return true
+    }
+
+    func loadMore() async {
+        guard hasMore else { return }
+        listCount += 50
+        await load()
+    }
+
     /// Takes a page of chats and marks the ones this Mac pinned itself.
     private func take(_ page: SessionPage) {
-        let pinnedHere = pins.pins(for: server)
+        let pinnedHere = pins.pins(for: cache.rootDirectory.lastPathComponent)
         sessions = page.sessions.map { chat in
             !chat.pinned && pinnedHere.contains(chat.id) ? chat.settingPinned(true) : chat
+        }
+        if checkedActivity.isEmpty && listKind == .chats {
+            for row in sessions { checkedActivity[row.id] = row.lastActive ?? .distantPast }
         }
     }
 
     /// Reads the list again without touching the chat on screen: a chat made on a phone, in Telegram
     /// or by a cron run is a chat this window has no event for.
-    func refreshSessions() async {
-        guard let payload = try? await session.sessionsPayload(archived: showingArchive ? .only : .exclude) else { return }
-        cache.write(payload, name: ChatCache.sessionsName(server: server))
+    func refreshSessions(checkActivity: Bool = false) async {
+        let request = UUID()
+        listRequest = request
         let previous = sessions
-        take(SessionPage(payload))
+        guard (try? await readList(request)) == true else { return }
         sessionsState = .ready
         // The open chat's own row follows the list: its title and count change while it is read.
         if let selection, let updated = sessions.first(where: { $0.id == selection }) {
@@ -248,6 +321,35 @@ final class ChatModel {
             Log.app.debug("sessions: \(added.count, privacy: .public) new chat(s) from elsewhere")
             prefetch()
         }
+        if checkActivity, listKind == .chats, !checkingActivity, push.state != .on,
+           UserDefaults.standard.object(forKey: "notifyActivity") as? Bool != false {
+            await checkReplies()
+        }
+    }
+
+    private func checkReplies() async {
+        checkingActivity = true
+        defer { checkingActivity = false }
+        var announced = 0
+        for row in sessions {
+            guard !Task.isCancelled, announced < 5 else { break }
+            let mark = checkedActivity[row.id] ?? .distantPast
+            guard let activity = row.lastActive, activity > mark, !row.active else { continue }
+            do {
+                let answer = try await session.latestAnswer(sessionID: row.id, after: mark)
+                guard !Task.isCancelled, listKind == .chats else { return }
+                if let answer, notify(row.id, label: row.label, answer: answer.text, source: .history) { announced += 1 }
+                checkedActivity[row.id] = activity
+            } catch { continue }
+        }
+    }
+
+    @discardableResult
+    private func notify(_ id: String, label: String, answer: String, source: ReplyInbox.Source) -> Bool {
+        let reading = visible && NSApp.isActive && (selection ?? draftStoredID) == id
+        guard inbox.receive(chat: id, answer: answer, from: source, reading: reading) else { return false }
+        TurnNotifier.shared.turnFinished(chat: label, answer: answer)
+        return true
     }
 
     /// Reads the chats around the open one while nothing else needs the wire, so opening one of them
@@ -265,31 +367,61 @@ final class ChatModel {
                 for _ in 0..<4 {
                     guard let id = queue.popFirst() else { break }
                     group.addTask {
-                        if cache.read(ChatCache.transcriptName(chat: id), olderThan: 900) != nil { return }
+                        if cache.read(ChatCache.transcriptName(chat: id)) != nil { return }
                         guard let payload = try? await session.messagesPayload(sessionID: id) else { return }
-                        cache.write(payload, name: ChatCache.transcriptName(chat: id))
+                        if !Task.isCancelled { cache.write(payload, name: ChatCache.transcriptName(chat: id), ifMissing: true) }
                     }
                 }
                 for await _ in group {
                     if Task.isCancelled { return }
                     guard let id = queue.popFirst() else { continue }
                     group.addTask {
-                        if cache.read(ChatCache.transcriptName(chat: id), olderThan: 900) != nil { return }
+                        if cache.read(ChatCache.transcriptName(chat: id)) != nil { return }
                         guard let payload = try? await session.messagesPayload(sessionID: id) else { return }
-                        cache.write(payload, name: ChatCache.transcriptName(chat: id))
+                        if !Task.isCancelled { cache.write(payload, name: ChatCache.transcriptName(chat: id), ifMissing: true) }
                     }
                 }
             }
         }
     }
 
+    private func showHistory(_ payload: JSONValue, id: String) {
+        backfill?.cancel()
+        let name = ChatCache.transcriptName(chat: id)
+        let page = ChatCache.preservingPrefix(cache.read(name), newest: payload)
+        cache.write(page, name: name)
+        items = Transcript.items(from: StoredMessage.page(page))
+        deliveries[queueKey, default: Deliveries()].restoreHistory(page)
+        let initial = items
+        backfill = Task {
+            guard let full = try? await session.backfill(sessionID: id, newest: payload),
+                  !Task.isCancelled, selection == id, full != page, full != payload else { return }
+            let all = Transcript.items(from: StoredMessage.page(full))
+            guard all.count >= initial.count else { return }
+            cache.write(full, name: name)
+            if items == initial { items = all }
+            else if let boundary = initial.first?.id, let i = all.firstIndex(where: { $0.id == boundary }) {
+                items.insert(contentsOf: all.prefix(i), at: 0)
+            }
+        }
+    }
+
     func open(_ id: String) async {
-        guard canLeaveUnstoredQueue else { return }
+        guard !submitting.contains(queueKey) else { return }
+        flushDeltas()
+        commandOutput = nil
+        cards = []
+        backfill?.cancel()
+        saveDraft()
+        let request = UUID()
+        opening = request
         let previousID = selection ?? draftStoredID
         let previousChat = chat
-        let previousRunning = running
+        let previousRunning = needsWatcher
 
         selection = id
+        (draft, drafts) = savedDrafts.removeValue(forKey: .stored(id)) ?? (cache.read(ChatCache.draftName(id))?.stringValue ?? "", [])
+        waitingQuestions = []
         isDraft = false
         creatingChat = false
         draftStoredID = nil
@@ -298,7 +430,6 @@ final class ChatModel {
         sendError = nil
         question = nil
         running = false
-        idleForQueue = false
         chat = nil
 
         // What was read last time, before anything is awaited: the chat is on screen in the same turn
@@ -324,13 +455,12 @@ final class ChatModel {
         do {
             let started = Date()
             let payload = try await session.messagesPayload(sessionID: id)
-            cache.write(payload, name: ChatCache.transcriptName(chat: id))
-            guard selection == id else { return }
-            items = Transcript.items(from: StoredMessage.page(payload))
+            guard selection == id, opening == request else { return }
+            showHistory(payload, id: id)
             transcriptState = .ready
             Log.app.debug("chat \(id.prefix(12), privacy: .public): read from the dashboard in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
         } catch {
-            guard selection == id else { return }
+            guard selection == id, opening == request else { return }
             if items.isEmpty {
                 transcriptState = .failed(ErrorMessage.of(error))
                 return
@@ -341,7 +471,13 @@ final class ChatModel {
         if let existing = watched.removeValue(forKey: id) {
             chat = existing
             await wire(existing)
-            running = true
+            guard self.chat === existing else { return }
+            if let joined = try? await existing.rejoin(), self.chat === existing {
+                running = joined.running
+                deliveries[queueKey, default: Deliveries()].restore(joined.pending, live: joined.liveID, items: &items)
+                if running { items = LiveTurn.resume(items, streamed: joined.streamed) }
+            }
+            guard self.chat === existing else { return }
             transcriptState = .ready
             return
         }
@@ -350,11 +486,12 @@ final class ChatModel {
         let chat = ChatSession(gateway: gateway, hub: hub)
         self.chat = chat
         do {
-            let joined = try await chat.join(storedID: id)
             await wire(chat)
             guard self.chat === chat else { return }
+            let joined = try await chat.join(storedID: id)
+            guard self.chat === chat else { await chat.leave(); return }
             running = joined.running
-            idleForQueue = !joined.running
+            deliveries[queueKey, default: Deliveries()].restore(joined.pending, live: joined.liveID, items: &items)
             // The live session knows the model it answers on better than the stored row does: a chat
             // started on another model than the dashboard's default is named only there.
             if let live = joined.model, !live.isEmpty {
@@ -363,9 +500,9 @@ final class ChatModel {
             if joined.running {
                 items = LiveTurn.resume(items, streamed: joined.streamed)
             }
-            await drainFollowUps()
         } catch {
             // A chat that cannot join is still readable; sending is what needs the socket.
+            guard self.chat === chat else { return }
             sendError = ErrorMessage.of(error)
         }
     }
@@ -373,6 +510,10 @@ final class ChatModel {
     /// Reads a file the person picked into the message under the field.
     func addFile(_ url: URL) {
         do {
+            if let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > AttachmentDraft.largestByteCount {
+                sendError = "That file is larger than 25 MB, which this client will not send."
+                return
+            }
             let data = try Data(contentsOf: url)
             guard data.count <= AttachmentDraft.largestByteCount else {
                 sendError = "That file is larger than 25 MB, which this client will not send."
@@ -392,28 +533,36 @@ final class ChatModel {
 
     /// Starts a chat that has no name yet: the dashboard names it from the first message.
     func newChat() async {
-        guard canLeaveUnstoredQueue else { return }
+        guard !submitting.contains(queueKey) else { return }
+        flushDeltas()
+        commandOutput = nil
+        cards = []
+        saveDraft()
+        backfill?.cancel()
+        opening = UUID()
         let previous = chat
         let previousID = selection ?? draftStoredID
-        let previousRunning = running
+        let previousRunning = needsWatcher
         chat = nil
         selection = nil
         selected = nil
         items = []
         running = false
-        idleForQueue = false
+        draftStoredID = nil
+        isDraft = true
+        draft = cache.read(ChatCache.draftName(nil))?.stringValue ?? ""
+        drafts = unsavedFiles
+        waitingQuestions = []
         question = nil
         status = nil
         sendError = nil
         transcriptState = .ready
         // A new chat answers on the dashboard's default until one is picked for it here.
         pickedDraftModel = nil
-        // The window shows the new chat at once: the session is asked for behind it, and only a
-        // message waits for the answer.
-        isDraft = true
+        pickedProvider = nil
+        // The first send creates the remote session, so an empty draft stays local.
         draftQueueID = UUID()
         let openingDraft = draftQueueID
-        draftStoredID = nil
         creatingChat = true
 
         await release(previous, storedID: previousRunning ? previousID : nil, opening: nil)
@@ -422,16 +571,7 @@ final class ChatModel {
         let chat = ChatSession(gateway: gateway, hub: hub)
         self.chat = chat
         await wire(chat)
-        do {
-            try await chat.create()
-            let stored = await chat.storedIdentity()
-            guard self.chat === chat else { return }
-            draftStoredID = stored
-        } catch {
-            guard self.chat === chat else { return }
-            isDraft = false
-            sendError = ErrorMessage.of(error)
-        }
+        guard self.chat === chat else { return }
         creatingChat = false
         // Which model the new chat will answer on is part of what the window promised to show, and
         // the menu's own read does not come back when it failed at launch.
@@ -466,24 +606,24 @@ final class ChatModel {
         if let storedID, storedID != opening {
             await watch(leaving, storedID: storedID)
         } else {
+            withdrawBanners(for: leaving)
             await leaving.leave()
         }
     }
 
     private func wire(_ chat: ChatSession) async {
         await chat.setEventSink { [weak self, weak chat] event in
-            Task { @MainActor in
+            await MainActor.run {
                 guard let self, let chat, self.chat === chat else { return }
                 self.apply(event)
             }
         }
         await chat.setQuestionSink { [weak self, weak chat] question in
-            Task { @MainActor in
-                guard let self else { return }
-                if let chat { self.questionOwners[question.id] = chat }
-                self.question = question
+            await MainActor.run {
+                guard let self, let chat, self.chat === chat else { return }
+                self.enqueue(question, from: chat)
                 if case .approval(let approval) = question {
-                    TurnNotifier.shared.questionAsked(chat: self.selected?.label ?? "Hermes", approval: approval)
+                    self.banner(approval, owner: chat, label: self.selected?.label ?? "Hermes")
                 }
             }
         }
@@ -497,21 +637,34 @@ final class ChatModel {
         watched[storedID] = chat
 
         await chat.setEventSink { [weak self, weak chat] event in
-            Task { @MainActor in
-                watcher.apply(event)
-                guard event.type == "message.complete" else { return }
-                self?.watched[storedID] = nil
-                TurnNotifier.shared.turnFinished(chat: label, answer: watcher.text)
-                if let chat { await chat.leave() }
+            await MainActor.run {
+                guard let self, let chat, self.watched[storedID] === chat else { return }
+                let key = QueueKey.stored(storedID)
+                if event.type == "approval.settled", let id = ChatSession.promptKey(event.payload) {
+                    self.withdraw(id, owner: chat)
+                }
+                if event.type == "request.cancel", let id = event.payload["id"]?.scalarString {
+                    self.withdraw(id, owner: chat)
+                }
+                if event.type == "session.info", let pending = event.payload["pending"]?.arrayValue {
+                    self.deliveries[key, default: Deliveries()].restore(pending, live: event.sessionID, items: &watcher.items)
+                }
+                if !event.queuedCancellation { watcher.apply(event) }
+                self.deliveries[key]?.apply(event, items: &watcher.items)
+                guard event.type == "message.complete", !event.queuedCancellation else { return }
+                self.notify(storedID, label: label, answer: watcher.text, source: .socket)
+                guard self.deliveries[key]?.hasQueuedMessages != true else { return }
+                self.watched[storedID] = nil
+                self.withdrawBanners(for: chat)
+                // The socket reader must be free to receive the session.close reply.
+                Task { await chat.leave() }
             }
         }
         await chat.setQuestionSink { [weak self, weak chat] question in
-            Task { @MainActor in
-                guard let self else { return }
-                if let chat { self.questionOwners[question.id] = chat }
-                self.question = question
+            await MainActor.run {
+                guard let self, let chat, self.watched[storedID] === chat else { return }
                 if case .approval(let approval) = question {
-                    TurnNotifier.shared.questionAsked(chat: label, approval: approval)
+                    self.banner(approval, owner: chat, label: label)
                 }
             }
         }
@@ -519,81 +672,164 @@ final class ChatModel {
 
     /// Sends what the person wrote into the open chat, with the files picked for it.
     func send() async {
-        // A chat being made: the words wait for the session instead of being refused, so hitting
-        // Return the moment the window opens a new chat still sends.
-        while creatingChat {
-            try? await Task.sleep(for: .milliseconds(60))
-        }
+        guard !creatingChat, !submitting.contains(queueKey) else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let files = drafts
         guard !text.isEmpty || !files.isEmpty, let chat else { return }
-        draft = ""
-        drafts = []
         sendError = nil
-        let key = queueKey
-        let followUp = FollowUp(text: text, files: files)
-        if running || submitting.contains(key) || stopping.contains(key) || followUps[key]?.isEmpty == false {
-            followUps[key, default: []].append(followUp)
-            await drainFollowUps()
-        } else {
-            await submit(followUp, to: chat, key: key)
+        let command = ChatCommand(draft, hasAttachments: !files.isEmpty)
+        switch command {
+        case .new: draft = ""; await newChat(); return
+        case .model: draft = ""; showModels = true; return
+        case .stop: draft = ""; await stop(); return
+        case .restart: confirmRestart = true; return
+        default: break
         }
-    }
-
-    private var canLeaveUnstoredQueue: Bool {
-        if selection == nil, draftStoredID == nil, !queuedMessages.isEmpty {
-            sendError = "Wait for the queued messages in this new chat before leaving it."
-            return false
-        }
-        return true
-    }
-
-    private func drainFollowUps() async {
-        guard idleForQueue, !running, let chat, !queuedMessages.isEmpty else { return }
-        let key = queueKey
-        guard !submitting.contains(key), !stopping.contains(key),
-              await gateway.currentState() == .ready,
-              self.chat === chat, queueKey == key, idleForQueue, !running,
-              !submitting.contains(key), !stopping.contains(key),
-              let next = followUps[key]?.first else { return }
-        followUps[key]?.removeFirst()
-        if followUps[key]?.isEmpty == true { followUps[key] = nil }
-        await submit(next, to: chat, key: key)
-    }
-
-    private func submit(_ followUp: FollowUp, to chat: ChatSession, key: QueueKey) async {
+        var key = queueKey
         submitting.insert(key)
-        idleForQueue = false
-        let text = followUp.text
-        let files = followUp.files
-        let shown = text.isEmpty
+        defer { submitting.remove(key) }
+        if isDraft, !(await chat.hasLiveSession) {
+            do {
+                try await chat.create(provider: pickedProvider, model: pickedDraftModel)
+                draftStoredID = await chat.storedIdentity()
+                if draftStoredID != nil {
+                    draftWrite?.cancel()
+                    cache.write(.null, name: ChatCache.draftName(nil))
+                    unsavedFiles = []
+                    saveDraft()
+                }
+                submitting.remove(key)
+                key = queueKey
+                submitting.insert(key)
+            } catch {
+                sendError = ErrorMessage.of(error)
+                return
+            }
+        }
+        if files.contains(where: \.isImage) {
+            do { try await chat.checkPhoto() }
+            catch { sendError = error.localizedDescription; return }
+        }
+        let id = UUID().uuidString
+        var shown = text.isEmpty
             ? (files.allSatisfy(\.isImage) ? "Describe the picture." : "Look at these files.")
             : text
-        items.append(.user(UserBubble(
-            key: "local-\(UUID().uuidString)",
-            text: shown,
-            attachments: files.map { Attachment(path: $0.name, name: $0.name, isImage: $0.isImage) }
-        )))
-        running = true
-        do {
-            // A file answers with the text that names it, which the prompt has to carry; a picture
-            // joins the vision queue of the turn on its own.
-            var refs: [String] = []
-            for file in files {
-                if let ref = try await chat.attach(file) { refs.append(ref) }
-            }
-            let prompt = refs.isEmpty ? shown : shown + "\n" + refs.joined(separator: "\n")
-            try await chat.submit(prompt)
-        } catch {
-            unconfirmed[key, default: []].append(followUp)
-            if self.chat === chat {
-                running = false
-                idleForQueue = false
-                sendError = "Delivery not confirmed: \(ErrorMessage.of(error))"
+        var prompt = shown
+        if case .server(let typed) = command {
+            do {
+                let result = try await chat.command(typed)
+                guard self.chat === chat else { return }
+                if draft == typed { draft = "" }
+                switch result["type"]?.stringValue {
+                case "exec": commandOutput = result["output"]?.stringValue ?? ""; return
+                case "send", "skill":
+                    guard let message = result["message"]?.stringValue, !message.isEmpty else { return }
+                    prompt = message
+                    shown = result["display"]?.stringValue ?? typed
+                    commandOutput = result["notice"]?.stringValue
+                default: commandOutput = "Unexpected command response."; return
+                }
+            } catch {
+                commandOutput = (error as? RPCFailure)?.message ?? ErrorMessage.of(error)
+                return
             }
         }
-        submitting.remove(key)
-        if self.chat === chat { await drainFollowUps() }
+        let bubble = UserBubble(
+            key: id,
+            text: shown,
+            attachments: files.map { Attachment(path: $0.name, name: $0.name, isImage: $0.isImage) },
+            sent: prompt
+        )
+        deliveries[key, default: Deliveries()].begin(bubble)
+        if draft.trimmingCharacters(in: .whitespacesAndNewlines) == text && drafts == files {
+            draft = ""
+            drafts = []
+        }
+        let active = running
+        if !active { items.append(.user(bubble)) }
+        do {
+            let receipt = try await chat.submit(prompt, files: files, id: id, fromComposer: command == nil)
+            guard self.chat === chat else { return }
+            deliveries[key]?.acknowledge(id, receipt: receipt, items: &items)
+            if receipt.delivery == .failed || receipt.delivery == .unknown {
+                restoreDraft(text, files)
+            }
+            if isDraft && draftStoredID != nil { await adoptDraft() }
+        } catch {
+            guard self.chat === chat else { return }
+            let rejected = Delivery.failure(error) == .failed
+            guard deliveries[key]?.failed(id, definitive: rejected) == true else { return }
+            items.removeAll { $0.id == id }
+            restoreDraft(text, files)
+            sendError = (rejected ? "" : "Delivery not confirmed: ") + ErrorMessage.of(error)
+        }
+    }
+
+    private func restoreDraft(_ text: String, _ files: [AttachmentDraft]) {
+        if draft.isEmpty && drafts.isEmpty { draft = text; drafts = files }
+    }
+
+    func restart() async {
+        draft = ""
+        commandOutput = "Waiting for the gateway…"
+        do { _ = try await session.perform(.restart) }
+        catch let refusal as DashboardError { commandOutput = refusal.localizedDescription; return }
+        catch { commandOutput = "Restart not acknowledged. Checking status…" }
+        for _ in 0..<60 {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            if await gateway.currentState() == .ready,
+               let status = try? await session.perform(.read(.status)), status["gateway_running"] == true {
+                commandOutput = "Gateway running."
+                return
+            }
+        }
+        commandOutput = "Could not confirm gateway status. Check before restarting again."
+    }
+
+    private func enqueue(_ next: AgentQuestion, from chat: ChatSession) {
+        guard question != next, !waitingQuestions.contains(next) else { return }
+        questionOwners[next.id] = chat
+        if question == nil { question = next } else { waitingQuestions.append(next) }
+    }
+
+    private func banner(_ approval: Approval, owner: ChatSession, label: String) {
+        let key = ObjectIdentifier(owner)
+        guard banners[key]?[approval.id] == nil else { return }
+        let token = UUID().uuidString
+        banners[key, default: [:]][approval.id] = token
+        TurnNotifier.shared.questionAsked(chat: label, approval: approval, identifier: token) { [weak self, weak owner] choice in
+            Task { @MainActor in
+                guard let self, let owner, self.banners[key]?[approval.id] == token,
+                      approval.choices.contains(choice),
+                      await owner.answer(.approval(approval), with: AgentAnswer.approval(choice)) else { return }
+                self.withdraw(approval.id, owner: owner)
+                if self.chat === owner { self.advance(approval.id) }
+            }
+        }
+    }
+
+    private func withdraw(_ id: String, owner: ChatSession) {
+        if let token = banners[ObjectIdentifier(owner)]?.removeValue(forKey: id) { TurnNotifier.shared.withdraw(token) }
+    }
+
+    private func withdrawBanners(for owner: ChatSession) {
+        if let table = banners.removeValue(forKey: ObjectIdentifier(owner)) {
+            for token in table.values { TurnNotifier.shared.withdraw(token) }
+        }
+        questionOwners = questionOwners.filter { $0.value !== owner }
+    }
+
+    func withdrawBanners() {
+        for table in banners.values { for id in table.values { TurnNotifier.shared.withdraw(id) } }
+        banners.removeAll()
+    }
+
+    private func advance(_ id: String) {
+        if let owner = questionOwners[id] { withdraw(id, owner: owner) }
+        questionOwners[id] = nil
+        waitingQuestions.removeAll { $0.id == id }
+        if question?.id == id { question = waitingQuestions.isEmpty ? nil : waitingQuestions.removeFirst() }
     }
 
     /// The chat that asked the question on screen: it need not be the one the window shows.
@@ -602,51 +838,54 @@ final class ChatModel {
     }
 
     /// Answers the question the agent waits on.
-    func answer(_ choice: String) async {
-        guard let question else { return }
+    func answer(_ choice: String, to question: AgentQuestion) async {
+        guard self.question == question else { return }
         let chat = owner(of: question)
-        questionOwners[question.id] = nil
-        await chat?.answer(question, with: AgentAnswer.approval(choice))
-        self.question = nil
+        if await chat?.answer(question, with: AgentAnswer.approval(choice)) == true, self.chat === chat { advance(question.id) }
+        else if self.question == question { sendError = "The approval was not confirmed." }
     }
 
-    func answerClarify(_ answers: [String: String?]) async {
-        guard let question else { return }
+    func answerClarify(_ answers: [String: String?], to question: AgentQuestion) async {
+        guard self.question == question else { return }
         let chat = owner(of: question)
-        questionOwners[question.id] = nil
-        await chat?.answer(question, with: AgentAnswer.clarify(answers))
-        self.question = nil
+        if await chat?.answer(question, with: AgentAnswer.clarify(answers)) == true, self.chat === chat {
+            advance(question.id)
+        }
     }
 
-    func answerSecret(_ value: String) async {
-        guard let question else { return }
+    func answerSecret(_ value: String, to question: AgentQuestion) async {
+        guard self.question == question else { return }
         let chat = owner(of: question)
-        questionOwners[question.id] = nil
-        await chat?.answer(question, with: AgentAnswer.secret(value))
-        self.question = nil
+        if await chat?.answer(question, with: AgentAnswer.secret(value)) == true, self.chat === chat {
+            advance(question.id)
+        }
     }
 
-    func dismissQuestion() async {
-        guard let question else { return }
+    func dismissQuestion(_ question: AgentQuestion) async {
+        guard self.question == question else { return }
         let chat = owner(of: question)
-        questionOwners[question.id] = nil
         switch question {
         case .approval:
-            await chat?.answer(question, with: AgentAnswer.approval("deny"))
+            await answer("deny", to: question)
+            return
         case .clarify:
             await chat?.answer(question, with: AgentAnswer.clarifyCancelled)
         case .secret:
             await chat?.refuse(question)
         }
-        self.question = nil
+        if self.chat === chat { advance(question.id) }
     }
 
     /// Asks the dashboard for the last turn again, with the very text the agent was sent.
     func askAgain(_ bubble: UserBubble) async {
-        guard let chat, !isDraft, !bubble.sent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let key = queueKey
+        guard let chat, !isDraft, !bubble.sent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              submitting.insert(key).inserted else { return }
+        defer { submitting.remove(key) }
         if running { await stop() }
         do {
             try await chat.retry()
+            guard self.chat === chat else { return }
             // The dashboard dropped the turn; the window drops it too and asks again.
             if let index = items.lastIndex(where: { item in
                 if case .user(let mine) = item { return mine.key == bubble.key }
@@ -655,10 +894,12 @@ final class ChatModel {
                 items = Array(items.prefix(index + 1))
             }
             sendError = nil
-            running = true
-            try await chat.submit(bubble.sent)
+            let receipt = try await chat.submit(bubble.sent, fromComposer: false)
+            if receipt.delivery == .unknown || receipt.delivery == .failed {
+                sendError = "Delivery not confirmed."
+            }
         } catch {
-            running = false
+            guard self.chat === chat else { return }
             sendError = ErrorMessage.of(error)
         }
     }
@@ -667,23 +908,45 @@ final class ChatModel {
         guard let chat else { return }
         let key = queueKey
         guard stopping.insert(key).inserted else { return }
-        idleForQueue = false
-        try? await chat.interrupt()
-        stopping.remove(key)
-        if self.chat === chat {
-            items = LiveTurn.close(items, interrupted: true)
-            running = false
-            await drainFollowUps()
-        }
+        defer { stopping.remove(key) }
+        do { try await chat.interrupt() }
+        catch { if self.chat === chat { sendError = ErrorMessage.of(error) } }
+    }
+
+    private func flushDeltas() {
+        guard !hiddenDeltas.isEmpty else { return }
+        items = hiddenDeltas.reduce(items) { LiveTurn.apply($1, to: $0) }
+        hiddenDeltas.removeAll()
     }
 
     private func apply(_ event: GatewayEvent) {
+        if !visible, event.type == "message.delta" || event.type == "reasoning.delta" {
+            hiddenDeltas.append(event)
+            if hiddenDeltas.count >= 256 { flushDeltas() }
+            return
+        }
+        flushDeltas()
+        if event.type.hasPrefix("subagent.") {
+            Subagent.update(event, cards: &cards)
+            return
+        }
+        if event.queuedCancellation {
+            deliveries[queueKey]?.apply(event, items: &items)
+            return
+        }
         let wasRunning = running
         switch event.type {
         case "message.start":
             running = true
-            idleForQueue = false
             status = nil
+        case "request.cancel":
+            if let id = event.payload["id"]?.scalarString { advance(id) }
+        case "approval.settled":
+            if let id = ChatSession.promptKey(event.payload) { advance(id) }
+        case "session.info":
+            if let pending = event.payload["pending"]?.arrayValue {
+                deliveries[queueKey, default: Deliveries()].restore(pending, live: event.sessionID, items: &items)
+            }
         case "status.update":
             status = event.payload["text"]?.stringValue
         case "thinking.delta":
@@ -694,19 +957,18 @@ final class ChatModel {
             sendError = event.payload["message"]?.stringValue
         case "message.complete":
             running = false
-            idleForQueue = true
             status = nil
         default:
             break
         }
         items = LiveTurn.apply(event, to: items)
+        deliveries[queueKey, default: Deliveries()].apply(event, items: &items)
 
         if event.type == "message.complete", let owner = chat {
             Task {
                 guard self.chat === owner else { return }
-                await self.drainFollowUps()
                 if self.chat === owner, wasRunning, self.isDraft, !self.running,
-                   self.queuedMessages.isEmpty, !self.submitting.contains(self.queueKey) {
+                   !self.submitting.contains(self.queueKey) {
                     await self.adoptDraft()
                 }
             }
@@ -721,11 +983,12 @@ final class ChatModel {
         if event.type == "message.complete", wasRunning {
             let answer: String
             if case .assistant(let turn)? = items.last {
-                answer = turn.text
+                answer = turn.answer
             } else {
                 answer = ""
             }
-            TurnNotifier.shared.turnFinished(chat: selected?.label ?? "Hermes", answer: answer)
+            notify(selection ?? draftStoredID ?? draftQueueID.uuidString, label: selected?.label ?? "Hermes",
+                   answer: answer, source: .socket)
         }
     }
 
@@ -765,8 +1028,7 @@ final class ChatModel {
 
     /// The bytes of a file the agent delivered.
     func fileData(_ path: String) async throws -> Data {
-        let token = try await session.accessToken()
-        return try await FileDownload(endpoint: session.endpoint).data(path: path, token: token)
+        try await session.download(path)
     }
 
     /// Writes a delivered file where the system can open it.
@@ -774,11 +1036,13 @@ final class ChatModel {
         Task {
             guard let data = try? await fileData(path) else { return }
             let name = path.split(separator: "/").last.map(String.init) ?? "file"
-            let destination = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            guard name != ".", name != ".." else { return }
+            let destination = directory.appendingPathComponent(name)
             do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
                 try data.write(to: destination)
-                NSWorkspace.shared.open(destination)
-                NSApp.activate(ignoringOtherApps: true)
+                previewURL = destination
             } catch {
                 sendError = "The file could not be written: \(error.localizedDescription)"
             }
@@ -798,6 +1062,11 @@ final class ChatModel {
     /// Answers this chat on another model from its next turn.
     func chooseModel(provider: String, model: String, confirmed: Bool = false) async {
         guard let chat, hasOpenChat else { return }
+        if isDraft, !(await chat.hasLiveSession) {
+            pickedProvider = provider
+            pickedDraftModel = model
+            return
+        }
         await loadModels()
         changingModel = true
         defer { changingModel = false }
@@ -849,10 +1118,37 @@ final class ChatModel {
 
     /// Shows the archive instead of the chats, or goes back to them.
     func toggleArchive() async {
-        showingArchive.toggle()
+        await switchList(archive: !showingArchive, cron: false)
+    }
+
+    func showCron(_ value: Bool) async {
+        guard value != showingCron else { return }
+        await switchList(archive: false, cron: value)
+    }
+
+    private func switchList(archive: Bool, cron: Bool) async {
+        guard !submitting.contains(queueKey) else { return }
+        flushDeltas()
+        saveDraft()
+        listRequest = UUID()
+        listCount = 50
+        hasMore = false
+        backfill?.cancel()
+        let previous = chat
+        let previousID = needsWatcher ? selection ?? draftStoredID : nil
+        chat = nil
+        isDraft = false
+        running = false
+        draftStoredID = nil
+        question = nil
+        waitingQuestions = []
+        sessions = []
+        showingArchive = archive
+        showingCron = cron
         selection = nil
         selected = nil
         items = []
+        await release(previous, storedID: previousID, opening: nil)
         await load()
     }
 
@@ -870,7 +1166,7 @@ final class ChatModel {
 
     /// Pins a chat on this Mac, where a plain dashboard refuses to keep it.
     func pin(_ summary: SessionSummary, pinned: Bool) {
-        pins.set(summary.id, pinned: pinned, for: server)
+        pins.set(summary.id, pinned: pinned, for: cache.rootDirectory.lastPathComponent)
         sessions = sessions.map { $0.id == summary.id ? $0.settingPinned(pinned) : $0 }
     }
 
@@ -881,26 +1177,42 @@ final class ChatModel {
         do {
             if summary.id == selection, let chat {
                 try await chat.rename(trimmed)
+            } else if let held = watched[summary.id] {
+                try await held.rename(trimmed)
             } else {
                 try await administrator().rename(storedID: summary.id, title: trimmed)
             }
-            await load()
-            if let selection { await open(selection) }
+            await refreshSessions()
         } catch {
             sendError = ErrorMessage.of(error)
         }
     }
 
+    private func deselect(_ id: String, deleting: Bool) async {
+        guard selection == id else { return }
+        opening = UUID()
+        backfill?.cancel()
+        flushDeltas()
+        if !deleting { saveDraft() }
+        let previous = chat
+        let watchID = !deleting && needsWatcher ? id : nil
+        chat = nil
+        selection = nil
+        selected = nil
+        items = []
+        question = nil
+        waitingQuestions = []
+        running = false
+        transcriptState = .ready
+        await release(previous, storedID: watchID, opening: nil)
+    }
+
     /// Files a chat away, or takes it back out of the archive.
     func archive(_ summary: SessionSummary, archived: Bool) async {
+        guard !submitting.contains(.stored(summary.id)) else { return }
         do {
             try await administrator().archive(storedID: summary.id, archived: archived)
-            if archived, summary.id == selection {
-                await chat?.leave()
-                chat = nil
-                selection = nil
-                items = []
-            }
+            if showingArchive != archived { await deselect(summary.id, deleting: false) }
             await load()
         } catch {
             sendError = ErrorMessage.of(error)
@@ -909,17 +1221,18 @@ final class ChatModel {
 
     /// Deletes a chat and everything in it.
     func delete(_ summary: SessionSummary) async {
+        guard !submitting.contains(.stored(summary.id)) else { return }
         do {
-            if summary.id == selection {
-                await chat?.leave()
-                chat = nil
-                selection = nil
-                items = []
-                transcriptState = .ready
-            }
             try await administrator().delete(storedID: summary.id)
-            followUps[.stored(summary.id)] = nil
-            unconfirmed[.stored(summary.id)] = nil
+            await deselect(summary.id, deleting: true)
+            if let held = watched.removeValue(forKey: summary.id) {
+                withdrawBanners(for: held)
+                await held.leave()
+            }
+            try cache.forget(summary.id)
+            pins.set(summary.id, pinned: false, for: cache.rootDirectory.lastPathComponent)
+            deliveries[.stored(summary.id)] = nil
+            savedDrafts[.stored(summary.id)] = nil
             await load()
         } catch {
             sendError = ErrorMessage.of(error)
@@ -942,7 +1255,7 @@ final class ChatModel {
         await load()
         // Re-opening the chat under the person would close its live session, and a turn in it with
         // it; a turn that runs is left alone, and the list is what a refresh is for.
-        if let selection, !running {
+        if let selection, !needsWatcher {
             await open(selection)
         }
     }

@@ -131,11 +131,14 @@ public struct StoredMessage: Sendable, Equatable {
     public let timestamp: Date?
     public let hidden: Bool
     public let images: [String]
+    public let commentary: [String]
+    public let messageUID: String?
+    var stableID: String { messageUID.map { "uid:" + $0 } ?? String(rowID) }
 
     public init(
         rowID: Int, role: String, text: String, reasoning: String? = nil, toolCalls: [ToolCall] = [],
         toolName: String? = nil, toolCallID: String? = nil, timestamp: Date? = nil, hidden: Bool = false,
-        images: [String] = []
+        images: [String] = [], commentary: [String] = [], messageUID: String? = nil
     ) {
         self.rowID = rowID
         self.role = role
@@ -147,6 +150,8 @@ public struct StoredMessage: Sendable, Equatable {
         self.timestamp = timestamp
         self.hidden = hidden
         self.images = images
+        self.commentary = commentary
+        self.messageUID = messageUID
     }
 }
 
@@ -209,12 +214,17 @@ extension StoredMessage {
         let role = json["role"]?.stringValue ?? "assistant"
         let (text, images) = Self.content(json["content"])
         let kind = json["display_kind"]?.stringValue
-        let shown = json["display_content"]?.stringValue ?? text
+        let summary = json["_compressed_summary"]?.flag == true
+        let projected = json["display_content"]?.stringValue ?? (summary ? "" : text)
+        let submitted = json["display_metadata"]?["submission_id"]?.stringValue != nil
+        let shown = role == "user" ? (submitted ? projected : ServiceMessages.userText(projected)) : ServiceMessages.readable(projected)
 
         // A user row the dashboard wrote for the model: the person did not write it.
         let writtenByServer = role == "user" && kind != nil && kind != "steer"
-        let oldNotice = role == "user" && kind == nil && Self.oldNotices.contains { shown.hasPrefix($0) }
-        let hidden = kind == "hidden" || writtenByServer || oldNotice || json["_compressed_summary"]?.flag == true
+        let oldNotice = role == "user" && kind == nil && !submitted &&
+            (Self.oldNotices.contains { shown.hasPrefix($0) } || ServiceMessages.isBatch(shown) ||
+             (shown.isEmpty && !projected.isEmpty && images.isEmpty))
+        let hidden = kind == "hidden" || writtenByServer || oldNotice || (summary && shown.isEmpty)
 
         let calls = json["tool_calls"]?.arrayValue?.compactMap { call -> ToolCall? in
             let function = call["function"]
@@ -227,13 +237,17 @@ extension StoredMessage {
             rowID: json["id"]?.intValue ?? 0,
             role: role,
             text: shown,
-            reasoning: json["reasoning"]?.stringValue ?? json["reasoning_content"]?.stringValue,
-            toolCalls: calls,
+            reasoning: summary || json["display_reasoning"] != nil ? json["display_reasoning"]?.stringValue :
+                json["reasoning"]?.stringValue ?? json["reasoning_content"]?.stringValue,
+            toolCalls: summary ? [] : calls,
             toolName: json["tool_name"]?.stringValue,
             toolCallID: json["tool_call_id"]?.stringValue,
             timestamp: json["timestamp"]?.numericValue.flatMap(SessionSummary.date),
             hidden: hidden,
-            images: images
+            images: summary ? [] : images,
+            commentary: json["display_commentary"]?.arrayValue?.compactMap(\.stringValue)
+                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? [],
+            messageUID: json["message_uid"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
         )
     }
 

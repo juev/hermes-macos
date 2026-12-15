@@ -23,34 +23,35 @@ public actor ChatHub {
     public var joinedChats: Int { chats.count }
 
     /// Who hears that the socket came back: the window reads its chat again and joins it anew.
-    public func setConnectionHandler(_ handler: (@Sendable () -> Void)?) {
+    public func setConnectionHandler(_ handler: (@Sendable () -> Void)?) async {
         onConnection = handler
+        // The socket may drop during the very first resume, before register has a live ID.
+        joinedGeneration = await gateway.setConnectionHandler { [weak self] generation in
+            Task { await self?.connectionCame(generation) }
+        }
     }
 
     func register(_ chat: ChatSession, liveID: String) async {
         chats[liveID] = chat
-        // The connection this chat just joined is not news to it; only a later one is.
-        joinedGeneration = max(joinedGeneration, await gateway.currentGeneration())
         guard !listening else { return }
         listening = true
         await gateway.setHandlers(
             onEvent: { [weak self] event in
                 guard let self else { return }
-                Task { await self.dispatch(event) }
+                await self.dispatch(event)
             },
             onRequest: { [weak self] request in
                 guard let self else { return }
-                Task { await self.dispatch(request) }
+                await self.dispatch(request)
             }
         )
-        await gateway.setConnectionHandler { [weak self] generation in
-            guard let self else { return }
-            Task { await self.connectionCame(generation) }
-        }
     }
 
-    func unregister(liveID: String) {
+    @discardableResult
+    func unregister(_ chat: ChatSession, liveID: String) -> Bool {
+        guard chats[liveID] === chat else { return false }
         chats[liveID] = nil
+        return true
     }
 
     private func connectionCame(_ generation: Int) {

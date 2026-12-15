@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// What the window has already read, kept on disk so opening the app or a chat paints before the
 /// dashboard answers. Nothing here is authoritative: a cached page is shown, then replaced by the
@@ -10,6 +11,8 @@ public final class ChatCache: @unchecked Sendable {
     /// on an actor — a cache that answers on the next turn of the run loop is a cache that arrives
     /// after the spinner has already been drawn.
     private let lock = NSLock()
+    private var retired = false
+    private var removed = Set<String>()
 
     private func withLock<T>(_ body: () -> T) -> T {
         lock.lock()
@@ -22,11 +25,32 @@ public final class ChatCache: @unchecked Sendable {
         self.fileManager = fileManager
     }
 
-    /// The cache the app keeps: `~/Library/Caches/<bundle>/`.
-    public static func standard() -> ChatCache {
-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        return ChatCache(root: base.appendingPathComponent("org.evsyukov.hermes.macos", isDirectory: true))
+    /// Old temporary files have no account identity. Never import them into a profile.
+    public static func history(server: String, tokens: Tokens?, base: URL = .applicationSupportDirectory) -> ChatCache {
+        let account = tokens.map { $0.userID.isEmpty ? "token:" + ($0.historyID ?? digest($0.accessToken)) : "user:" + $0.userID } ?? "anonymous"
+        let profile = [server, tokens?.provider ?? "", account].joined(separator: "\u{0}")
+        return ChatCache(root: base.appending(path: "Hermes/History/" + digest(profile)))
+    }
+
+    static func digest(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public func erase() throws {
+        try lock.withLock {
+            retired = true
+            if fileManager.fileExists(atPath: root.path) { try fileManager.removeItem(at: root) }
+        }
+    }
+
+    public func forget(_ id: String) throws {
+        try lock.withLock {
+            for name in [Self.transcriptName(chat: id), Self.positionName(id), Self.draftName(id)] {
+                removed.insert(name)
+                let url = file(named: name)
+                if fileManager.fileExists(atPath: url.path) { try fileManager.removeItem(at: url) }
+            }
+        }
     }
 
     /// Reads a stored payload; nil when there is none or it is older than [maxAge].
@@ -37,6 +61,7 @@ public final class ChatCache: @unchecked Sendable {
     }
 
     private func readLocked(_ name: String, olderThan maxAge: TimeInterval?) -> JSONValue? {
+        guard !retired, !removed.contains(name) else { return nil }
         let url = file(named: name)
         guard let attributes = try? fileManager.attributesOfItem(atPath: url.path),
               let modified = attributes[.modificationDate] as? Date else { return nil }
@@ -46,9 +71,11 @@ public final class ChatCache: @unchecked Sendable {
     }
 
     /// Writes a payload, replacing what was there.
-    public func write(_ json: JSONValue, name: String) {
+    public func write(_ json: JSONValue, name: String, ifMissing: Bool = false) {
         withLock {
+            guard !retired, !removed.contains(name) else { return }
             let url = file(named: name)
+            if ifMissing && fileManager.fileExists(atPath: url.path) { return }
             do {
                 try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try json.encoded().write(to: url, options: .atomic)
@@ -82,7 +109,20 @@ public final class ChatCache: @unchecked Sendable {
 
 extension ChatCache {
     /// The name a dashboard's chat list is kept under, and the one a chat's history is kept under.
-    public static func sessionsName(server: String) -> String { "chats/sessions.json" }
+    public static func sessionsName(server: String) -> String { "lists/" + digest(server) + ".json" }
+    public static func positionName(_ id: String) -> String { "reading/" + digest(id) + ".json" }
+    public static func draftName(_ id: String?) -> String { "drafts/" + (id.map(digest) ?? "new") + ".json" }
+
+    /// Keep a verified prefix while fetching older pages. A changed boundary invalidates the prefix.
+    public static func preservingPrefix(_ old: JSONValue?, newest: JSONValue) -> JSONValue {
+        guard let rows = old?["messages"]?.arrayValue, let page = newest["messages"]?.arrayValue,
+              newest["pagination"]?["has_more"]?.boolValue ?? (page.count >= 50),
+              let id = page.first?["id"]?.scalarString, let boundary = rows.firstIndex(where: { $0["id"]?.scalarString == id }),
+              boundary > 0 else { return newest }
+        var merged = newest.objectValue ?? [:]
+        merged["messages"] = .array(Array(rows.prefix(boundary)) + page)
+        return .object(merged)
+    }
 
     public static func transcriptName(chat id: String) -> String {
         let safe = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? id

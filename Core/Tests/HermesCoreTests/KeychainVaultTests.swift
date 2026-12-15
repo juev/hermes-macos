@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import Testing
 @testable import HermesCore
 
@@ -13,13 +14,13 @@ struct KeychainVaultTests {
     func tokens() throws {
         let vault = KeychainVault(service: service())
         defer { vault.delete() }
-        vault.saveTokens(tokens("a"), for: "https://a")
-        vault.saveTokens(tokens("b"), for: "https://b")
+        try vault.saveTokens(tokens("a"), for: "https://a")
+        try vault.saveTokens(tokens("b"), for: "https://b")
         #expect(vault.tokens(for: "https://a")?.accessToken == "a")
         #expect(vault.tokens(for: "https://b")?.accessToken == "b")
         #expect(vault.servers.count == 2)
 
-        vault.forgetTokens(for: "https://a")
+        try vault.forgetTokens(for: "https://a")
         #expect(vault.tokens(for: "https://a") == nil)
         #expect(vault.tokens(for: "https://b") != nil)
     }
@@ -28,11 +29,11 @@ struct KeychainVaultTests {
     func push() throws {
         let vault = KeychainVault(service: service())
         defer { vault.delete() }
-        vault.saveTokens(tokens("a"), for: "https://a")
+        try vault.saveTokens(tokens("a"), for: "https://a")
         var secrets = KeychainVault.PushSecrets()
         secrets.user = "hermes-macos"
         secrets.password = "secret"
-        vault.savePush(secrets)
+        try vault.savePush(secrets)
 
         #expect(vault.push().user == "hermes-macos")
         // A fresh instance reads what the other wrote: the item is the truth, not the cache.
@@ -47,5 +48,37 @@ struct KeychainVaultTests {
         #expect(vault.tokens(for: "https://nothing") == nil)
         #expect(vault.push().isEmpty)
         #expect(vault.servers.isEmpty)
+    }
+
+    @Test func unreadableVaultCannotClaimToHaveSavedASignIn() throws {
+        let vault = KeychainVault(service: service(), interactive: false)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: vault.service,
+            kSecAttrAccount as String: vault.account,
+            kSecValueData as String: Data("invalid".utf8)
+        ]
+        try #require(SecItemAdd(query as CFDictionary, nil) == errSecSuccess)
+        defer { vault.delete() }
+        let storage = VaultTokenStorage(vault: vault)
+        #expect(throws: (any Error).self) { try storage.save(tokens("new"), for: "a") }
+        #expect(throws: (any Error).self) { try storage.save(nil, for: "a") }
+        #expect(KeychainVault(service: vault.service, interactive: false).tokens(for: "a") == nil)
+    }
+
+    @Test func retiredSessionCannotSignBackIn() throws {
+        let vault = KeychainVault(service: service())
+        defer { vault.delete() }
+        let binding = VaultTokenStorage(vault: vault)
+        try binding.save(tokens("old"), for: "a")
+        try vault.savePush(.init(user: "one"), for: "a")
+        try vault.savePush(.init(user: "two"), for: "b")
+        binding.retire()
+        try vault.forgetTokens(for: "a", pushProfile: "a")
+        #expect(throws: CancellationError.self) { try binding.save(tokens("late"), for: "a") }
+        let reopened = KeychainVault(service: vault.service)
+        #expect(reopened.tokens(for: "a") == nil)
+        #expect(reopened.push(for: "a").isEmpty)
+        #expect(reopened.push(for: "b").user == "two")
     }
 }

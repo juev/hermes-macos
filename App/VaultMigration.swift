@@ -16,33 +16,30 @@ enum VaultMigration {
 
         let bookmarks = ServerBookmarks()
         let legacy = KeychainTokenStorage()
-        var moved = false
         for address in bookmarks.servers {
             guard let tokens = try? legacy.tokens(for: address) else { continue }
-            vault.saveTokens(tokens, for: address)
-            moved = true
+            do {
+                try vault.saveTokens(tokens, for: address)
+                try legacy.save(nil, for: address)
+            } catch { Log.app.error("Could not migrate dashboard credentials") }
         }
 
         var secrets = KeychainVault.PushSecrets()
         if let data = Keychain.read(account: "push-keys") {
-            secrets.keys = try? JSONDecoder().decode(PushKeys.self, from: data)
+            guard let keys = try? JSONDecoder().decode(PushKeys.self, from: data) else { return }
+            secrets.keys = keys
         }
-        if let data = Keychain.read(account: "push-credentials"),
-           let values = try? JSONDecoder().decode([String: String].self, from: data) {
+        if let data = Keychain.read(account: "push-credentials") {
+            guard let values = try? JSONDecoder().decode([String: String].self, from: data) else { return }
             secrets.user = values["user"]
             secrets.password = values["password"]
             secrets.token = values["token"]
         }
-        if !secrets.isEmpty {
-            vault.savePush(secrets)
-            moved = true
-        }
-
-        guard moved else { return }
-        for address in bookmarks.servers {
-            try? legacy.save(nil, for: address)
-        }
-        Keychain.remove(account: "push-keys")
-        Keychain.remove(account: "push-credentials")
+        guard !secrets.isEmpty else { return }
+        do {
+            try vault.savePush(secrets)
+            if secrets.keys != nil { Keychain.remove(account: "push-keys") }
+            if secrets.user != nil || secrets.token != nil { Keychain.remove(account: "push-credentials") }
+        } catch { Log.app.error("Could not migrate push credentials") }
     }
 }

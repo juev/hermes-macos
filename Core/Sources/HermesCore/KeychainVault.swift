@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import OSLog
 import Security
 
@@ -36,6 +37,7 @@ public final class KeychainVault: @unchecked Sendable {
     private struct Contents: Codable {
         var tokens: [String: Tokens] = [:]
         var push: PushSecrets = PushSecrets()
+        var profiles: [String: PushSecrets]?
     }
 
     public let service: String
@@ -52,7 +54,9 @@ public final class KeychainVault: @unchecked Sendable {
     }
     private var attempt: Read?
 
-    public init(service: String = "org.evsyukov.hermes.macos", account: String = "vault") {
+    private let interactive: Bool
+    public init(service: String = "org.evsyukov.hermes.macos", account: String = "vault", interactive: Bool = true) {
+        self.interactive = interactive
         self.service = service
         self.account = account
     }
@@ -63,19 +67,21 @@ public final class KeychainVault: @unchecked Sendable {
         withLock { contents()?.tokens[server] }
     }
 
-    public func saveTokens(_ tokens: Tokens?, for server: String) {
-        withLock {
+    public func saveTokens(_ tokens: Tokens?, for server: String) throws {
+        try withLock {
             var current = contents() ?? Contents()
             current.tokens[server] = tokens
-            store(current)
+            try store(current)
         }
     }
 
-    public func forgetTokens(for server: String) {
-        withLock {
-            guard var current = contents() else { return }
+    public func forgetTokens(for server: String, pushProfile: String? = nil) throws {
+        try withLock {
+            var current = contents() ?? Contents()
+            if case .missing = attempt { return }
             current.tokens[server] = nil
-            store(current)
+            if let pushProfile { current.profiles?[pushProfile] = nil }
+            try store(current)
         }
     }
 
@@ -94,15 +100,21 @@ public final class KeychainVault: @unchecked Sendable {
 
     // MARK: Push
 
-    public func push() -> PushSecrets {
-        withLock { contents()?.push ?? PushSecrets() }
+    public func push(for profile: String? = nil) -> PushSecrets {
+        withLock {
+            if let profile { return contents()?.profiles?[profile] ?? PushSecrets() }
+            return contents()?.push ?? PushSecrets()
+        }
     }
 
-    public func savePush(_ push: PushSecrets) {
-        withLock {
+    public func savePush(_ push: PushSecrets, for profile: String? = nil) throws {
+        try withLock {
             var current = contents() ?? Contents()
-            current.push = push
-            store(current)
+            if let profile {
+                if current.profiles == nil { current.profiles = [:] }
+                current.profiles?[profile] = push.isEmpty ? nil : push
+            } else { current.push = push }
+            try store(current)
         }
     }
 
@@ -117,10 +129,10 @@ public final class KeychainVault: @unchecked Sendable {
 
     // MARK: The item
 
-    private func withLock<T>(_ body: () -> T) -> T {
+    private func withLock<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
         defer { lock.unlock() }
-        return body()
+        return try body()
     }
 
     private func contents() -> Contents? {
@@ -135,16 +147,23 @@ public final class KeychainVault: @unchecked Sendable {
         KeychainVault.logRead(account)
         var query = baseQuery()
         query[kSecReturnData as String] = true
+        if !interactive {
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            query[kSecUseAuthenticationContext as String] = context
+        }
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         guard status == errSecSuccess, let data = item as? Data,
               let contents = try? JSONDecoder().decode(Contents.self, from: data) else {
-            if status == errSecItemNotFound || status == errSecSuccess {
+            if status == errSecItemNotFound {
                 attempt = .missing
             } else {
-                attempt = .refused(status)
-                KeychainVault.logRefusal(status)
+                // Do not replace an unreadable vault with an empty one.
+                let failure = status == errSecSuccess ? errSecDecode : status
+                attempt = .refused(failure)
+                KeychainVault.logRefusal(failure)
             }
             return nil
         }
@@ -159,16 +178,22 @@ public final class KeychainVault: @unchecked Sendable {
             .error("keychain read refused with status \(status, privacy: .public)")
     }
 
-    private func store(_ contents: Contents) {
-        loaded = contents
-        attempt = .found(contents)
-        let data = (try? JSONEncoder().encode(contents)) ?? Data()
+    private func store(_ contents: Contents) throws {
+        if case .refused(let status) = attempt {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+        }
+        let data = try JSONEncoder().encode(contents)
         var query = baseQuery()
         let attributes: [String: Any] = [kSecValueData as String: data]
-        if SecItemUpdate(query as CFDictionary, attributes as CFDictionary) == errSecSuccess { return }
-        query[kSecValueData as String] = data
-        query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        SecItemAdd(query as CFDictionary, nil)
+        var result = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if result == errSecItemNotFound {
+            query[kSecValueData as String] = data
+            query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            result = SecItemAdd(query as CFDictionary, nil)
+        }
+        guard result == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(result)) }
+        loaded = contents
+        attempt = .found(contents)
     }
 
     private func baseQuery() -> [String: Any] {
@@ -181,8 +206,13 @@ public final class KeychainVault: @unchecked Sendable {
 }
 
 /// The tokens of a dashboard, kept in the vault.
-public struct VaultTokenStorage: TokenStorage {
+public final class VaultTokenStorage: TokenStorage, @unchecked Sendable {
     public let vault: KeychainVault
+    private let lock = NSLock()
+    private var retired = false
+
+    /// Do not let an old, in-flight refresh put credentials back after sign-out.
+    public func retire() { lock.withLock { retired = true } }
 
     public init(vault: KeychainVault) {
         self.vault = vault
@@ -193,10 +223,13 @@ public struct VaultTokenStorage: TokenStorage {
     }
 
     public func save(_ tokens: Tokens?, for server: String) throws {
-        if let tokens {
-            vault.saveTokens(tokens, for: server)
-        } else {
-            vault.forgetTokens(for: server)
+        try lock.withLock {
+            guard !retired else { throw CancellationError() }
+            if let tokens {
+                try vault.saveTokens(tokens, for: server)
+            } else {
+                try vault.forgetTokens(for: server)
+            }
         }
     }
 }

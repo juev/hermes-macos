@@ -23,8 +23,16 @@ public enum LiveTurn {
         case "message.interim":
             let text = payload["text"]?.stringValue ?? ""
             let alreadyStreamed = payload["already_streamed"]?.flag ?? false
-            guard !alreadyStreamed, !text.isEmpty else { return items }
-            return update(items, newKey: newKey) { $0 + [.text(text)] }
+            guard !text.isEmpty else { return items }
+            if alreadyStreamed {
+                guard case .assistant(let current)? = items.last, current.streaming, current.text.contains(text) else { return items }
+            }
+            var result = open(items, newKey: newKey)
+            guard case .assistant(var turn)? = result.last else { return items }
+            if !alreadyStreamed { turn.parts.append(.text(text)) }
+            turn.interim.append(text)
+            result[result.count - 1] = .assistant(turn)
+            return result
 
         case "reasoning.delta":
             guard let text = payload["text"]?.stringValue else { return items }
@@ -127,7 +135,9 @@ public enum LiveTurn {
         } else {
             parts.append(.text(missing))
         }
-        return opened.dropLast() + [.assistant(AssistantTurn(key: turn.key, parts: parts, streaming: true))]
+        var resumed = turn
+        resumed.parts = parts
+        return opened.dropLast() + [.assistant(resumed)]
     }
 
     // MARK: - The open turn
@@ -165,14 +175,20 @@ public enum LiveTurn {
         }
 
         // The final text replaces what streamed, which may lack what the dashboard rendered at the end.
-        if let final = payload["text"]?.stringValue ?? payload["rendered"]?.stringValue, !final.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let raw = payload["text"]?.stringValue ?? payload["rendered"]?.stringValue, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let final = ServiceMessages.readable(raw)
+            turn.finalText = final
             let streamed = turn.parts.compactMap { part -> String? in
                 if case .text(let text) = part { return text }
                 return nil
             }.joined()
             if streamed.trimmingCharacters(in: .whitespacesAndNewlines) != final.trimmingCharacters(in: .whitespacesAndNewlines) {
                 let textParts = turn.parts.indices.filter { index in if case .text = turn.parts[index] { true } else { false } }
-                if textParts.count == 1, let only = textParts.first {
+                if !turn.interim.isEmpty {
+                    turn.parts.removeAll { if case .text = $0 { return true }; return false }
+                    turn.parts += turn.interim.map(Part.text)
+                    if !final.isEmpty && turn.interim.last != final { turn.parts.append(.text(final)) }
+                } else if textParts.count == 1, let only = textParts.first {
                     turn.parts[only] = .text(final)
                 } else if streamed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     turn.parts.append(.text(final))

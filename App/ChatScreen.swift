@@ -1,30 +1,35 @@
 import HermesCore
 import HermesUI
 import SwiftUI
+import QuickLook
 
 /// The chats on the left, the one that is open on the right.
 struct ChatScreen: View {
     @State private var model: ChatModel
     @State private var selection: SessionSummary.ID?
     @State private var showingSettings = false
+    @Environment(\.locale) private var locale
+    @State private var admin = false
+    @Environment(\.scenePhase) private var phase
     @State private var renaming: SessionSummary?
     @State private var newTitle = ""
     @State private var deleting: SessionSummary?
 
     let gatewayState: GatewaySession.State
-    let tailnet: TailnetModel
+    let connection: ConnectionModel
     let onDisconnect: () -> Void
 
     init(
         session: DashboardSession,
+        history: ChatCache,
         gateway: GatewaySession,
         hub: ChatHub,
-        tailnet: TailnetModel,
+        connection: ConnectionModel,
         gatewayState: GatewaySession.State = .ready,
         onDisconnect: @escaping () -> Void = {}
     ) {
-        _model = State(initialValue: ChatModel(session: session, gateway: gateway, hub: hub))
-        self.tailnet = tailnet
+        _model = State(initialValue: ChatModel(session: session, gateway: gateway, hub: hub, history: history))
+        self.connection = connection
         self.gatewayState = gatewayState
         self.onDisconnect = onDisconnect
     }
@@ -33,6 +38,12 @@ struct ChatScreen: View {
         NavigationSplitView {
             VStack(spacing: 0) {
                 // The field keeps its place: whatever is below it changes, it does not.
+                Picker("Conversations", selection: Binding(get: { model.showingCron }, set: { value in
+                    Task { await model.showCron(value) }
+                })) {
+                    Text("Chats").tag(false)
+                    Text("Cron").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().padding(.horizontal)
                 SearchField(text: Binding(get: { model.query }, set: { model.query = $0 }))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
@@ -40,11 +51,16 @@ struct ChatScreen: View {
                 Group {
                     if model.isSearching {
                         searchResults
+                    } else if model.showingCron {
+                        cronRuns
                     } else {
                         sessions
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if model.hasMore && !model.isSearching {
+                    Button("Load more") { Task { await model.loadMore() } }.padding(.bottom, 6)
+                }
             }
             .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 380)
         } detail: {
@@ -55,14 +71,42 @@ struct ChatScreen: View {
                 detail
             }
         }
-        .task { await model.load() }
+        .task { await model.start() }
+        .quickLookPreview($model.previewURL)
+        .onChange(of: phase == .active && !showingSettings && !admin, initial: true) { _, visible in
+            model.visible = visible
+        }
+        .onDisappear {
+            model.saveDraft()
+            model.withdrawBanners()
+            model.push.stopListening()
+        }
+        .sheet(isPresented: $admin) { ServerView(session: model.session, gateway: model.gateway) }
+        .confirmationDialog("Restart the gateway and interrupt active runs?", isPresented: $model.confirmRestart) {
+            Button("Restart", role: .destructive) { Task { await model.restart() } }
+        }
+        .sheet(isPresented: $model.showModels) {
+            List {
+                ForEach(model.modelList?.providers ?? []) { provider in
+                    Section(provider.name) {
+                        ForEach(provider.models, id: \.self) { name in
+                            Button(name) {
+                                model.showModels = false
+                                Task { await model.chooseModel(provider: provider.slug, model: name) }
+                            }
+                        }
+                    }
+                }
+            }.frame(width: 420, height: 360)
+            Button("Done") { model.showModels = false }.padding()
+        }
         // The list is read again while the window is open: a chat made on a phone is not an event this
         // app receives. Quietly, so the open chat is not disturbed.
         .task {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(45))
                 if Task.isCancelled { return }
-                await model.refreshSessions()
+                await model.refreshSessions(checkActivity: true)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -70,7 +114,10 @@ struct ChatScreen: View {
         }
         .onChange(of: selection) { _, id in
             guard let id, id != model.selection else { return }
-            Task { await model.open(id) }
+            Task {
+                await model.open(id)
+                if selection == id { selection = model.selection }
+            }
         }
         .onChange(of: model.selection) { _, id in
             if selection != id { selection = id }
@@ -78,7 +125,7 @@ struct ChatScreen: View {
         .sheet(isPresented: $showingSettings) {
             SettingsView(
                 push: model.push,
-                tailnet: tailnet,
+                connection: connection,
                 address: model.serverAddress,
                 onChangeServer: onDisconnect
             )
@@ -105,6 +152,9 @@ struct ChatScreen: View {
             Text("The chat and its messages are removed from the dashboard. This cannot be undone.")
         }
         .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button { admin = true } label: { Label("Manage server", systemImage: "server.rack") }
+            }
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     Task { await model.reload() }
@@ -134,6 +184,26 @@ struct ChatScreen: View {
                 }
                 .keyboardShortcut(",", modifiers: .command)
                 .help("Server and notifications (⌘,)")
+            }
+        }
+    }
+
+    private var cronRuns: some View {
+        List(selection: $selection) {
+            ForEach(model.sections) { section in
+                Section(LocalizedStringKey(Sidebar.title(for: section.group, locale: locale))) {
+                    let groups = Dictionary(grouping: section.chats) { Sidebar.cronKey($0) ?? $0.id }
+                    ForEach(section.chats) { chat in
+                        let name = Sidebar.cronKey(chat) ?? chat.id
+                        if let runs = groups[name], runs.first?.id == chat.id {
+                            if runs.count > 1 {
+                                DisclosureGroup("\(name) (\(runs.count))") {
+                                    ForEach(runs) { run in Text(run.label).tag(run.id) }
+                                }
+                            } else { Text(chat.label).tag(chat.id) }
+                        }
+                    }
+                }
             }
         }
     }
@@ -194,7 +264,6 @@ struct ChatScreen: View {
                     get: { selection },
                     set: { id in
                         guard let id else { return }
-                        selection = id
                         Task { await model.openSearchResult(id) }
                     }
                 ))
@@ -287,6 +356,21 @@ struct ChatScreen: View {
     private var detail: some View {
         VStack(spacing: 0) {
             header
+            if let error = model.sendError { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
+            if let status = model.status { Text(status).font(.caption) }
+            if let output = model.commandOutput {
+                HStack {
+                    ScrollView { Text(verbatim: output).textSelection(.enabled) }.frame(maxHeight: 140)
+                    Button("Dismiss") { model.commandOutput = nil }
+                }.padding(8)
+            }
+            if !model.cards.isEmpty {
+                ScrollView {
+                    ForEach(model.cards) { card in
+                        LabeledContent(card.goal, value: [card.status, card.tool].compactMap { $0 }.joined(separator: " · "))
+                    }
+                }.frame(maxHeight: 120).padding(.horizontal)
+            }
             detailBody
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -302,7 +386,7 @@ struct ChatScreen: View {
         case .failed(let message):
             ContentUnavailableView("The chat could not be read", systemImage: "exclamationmark.triangle", description: Text(message))
         case .ready:
-            if model.items.isEmpty && !model.isDraft {
+            if model.items.isEmpty && !model.isDraft && !model.hasOpenChat {
                 ContentUnavailableView("Nothing here yet", systemImage: "bubble.left", description: Text("This chat has no stored messages."))
             } else {
                 VStack(spacing: 0) {
@@ -313,15 +397,17 @@ struct ChatScreen: View {
                     if let question = model.question {
                         QuestionCard(
                             question: question,
-                            onChoice: { choice in Task { await model.answer(choice) } },
-                            onClarify: { answers in Task { await model.answerClarify(answers) } },
-                            onCancel: { Task { await model.dismissQuestion() } },
-                            onSecret: { value in Task { await model.answerSecret(value) } }
+                            onChoice: { choice in Task { await model.answer(choice, to: question) } },
+                            onClarify: { answers in Task { await model.answerClarify(answers, to: question) } },
+                            onCancel: { Task { await model.dismissQuestion(question) } },
+                            onSecret: { value in Task { await model.answerSecret(value, to: question) } }
                         )
+                        .id((model.selection ?? "") + ":" + question.id)
                     }
                     TranscriptView(
                         items: model.items,
                         chatID: model.selection,
+                        history: model.cache,
                         loadFile: { path in try await model.fileData(path) },
                         openFile: { path in model.openFile(path) },
                         onAskAgain: { bubble in Task { await model.askAgain(bubble) } }
@@ -335,15 +421,22 @@ struct ChatScreen: View {
                         onSend: { Task { await model.send() } },
                         onStop: { Task { await model.stop() } }
                     )
-                    if let next = model.queuedMessages.first {
-                        Text("Queued on this Mac (\(model.queuedMessages.count)): \(next)")
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal)
+                    .contextMenu {
+                        Button("New chat") { Task { await model.newChat() } }
+                        Button("Models") { model.showModels = true }
+                        Button("Manage server") { admin = true }
+                        Button("Attach a file or a picture") { pickFile() }
                     }
-                    if let latest = model.unconfirmedMessages.last {
-                        Text("Delivery not confirmed: \(latest)")
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal)
+                    if !model.pendingRows.isEmpty {
+                        ScrollView {
+                            ForEach(model.pendingRows) { row in
+                                (Text(LocalizedStringKey(row.delivery.rawValue.capitalized)) + Text(verbatim: ": " + row.bubble.text))
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal)
+                            }
+                        }
+                        .defaultScrollAnchor(.bottom)
+                        .frame(height: CGFloat(min(4, model.pendingRows.count)) * 30)
                     }
                 }
             }

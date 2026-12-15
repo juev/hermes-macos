@@ -3,6 +3,7 @@ import SwiftUI
 
 /// The chats of the dashboard, newest activity first.
 public struct SessionListView: View {
+    @Environment(\.locale) private var locale
     public let sections: [Sidebar.Section]
     @Binding public var selection: SessionSummary.ID?
     public let onRename: ((SessionSummary) -> Void)?
@@ -60,7 +61,7 @@ public struct SessionListView: View {
                             }
                     }
                 } header: {
-                    Text(Sidebar.title(for: section.group))
+                    Text(LocalizedStringKey(Sidebar.title(for: section.group, locale: locale)))
                         .font(Theme.Fonts.sectionLabel)
                         .foregroundStyle(.tertiary)
                 }

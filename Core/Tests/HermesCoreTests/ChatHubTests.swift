@@ -106,6 +106,41 @@ struct ChatHubTests {
         await gateway.stop()
     }
 
+    @Test func recoverInterruptedFirstResume() async throws {
+        let first = FakeSocket()
+        let next = FakeSocket()
+        first.push(readyFrame())
+        next.push(readyFrame())
+        let gateway = GatewaySession(endpoint: endpoint, credentials: FakeCredentials(),
+                                     transport: ScriptedTransport([.socket(first), .socket(next)]),
+                                     firstPause: .milliseconds(20))
+        await gateway.start()
+        try await waitUntil { await gateway.currentState() == .ready }
+        let hub = ChatHub(gateway: gateway)
+        let came = Recorder<Int>()
+        await hub.setConnectionHandler { came.record(1) }
+        let chat = ChatSession(gateway: gateway, hub: hub)
+        async let join = chat.join(storedID: "stored")
+        try await waitUntil { first.sentFrames.contains { $0["method"] == "session.resume" } }
+        #expect(await !chat.needsRejoin(on: 1))
+        first.finish()
+        do {
+            _ = try await join
+            Issue.record("The first socket closed without answering")
+        } catch { }
+        try await waitUntil { came.all.count == 1 }
+        #expect(await chat.needsRejoin(on: 2))
+        async let recovered = chat.rejoin()
+        try await waitUntil { next.sentFrames.contains { $0["method"] == "session.resume" } }
+        let frame = try #require(next.sentFrames.last { $0["method"] == "session.resume" })
+        #expect(frame["params"]?["session_id"] == "stored")
+        let reply: JSONValue = ["jsonrpc":"2.0", "id":frame["id"]!, "result":["session_id":"live"]]
+        next.push(reply.encodedString)
+        #expect(try await recovered?.liveID == "live")
+        #expect(await !chat.needsRejoin(on: 2))
+        await gateway.stop()
+    }
+
     @Test("The hub says a connection came only after the one the chats joined")
     func connectionCame() async throws {
         let first = FakeSocket()

@@ -30,10 +30,8 @@ final class PushModel {
     private var listener: PushListener?
     let device: String
 
-    private static let enabledKey = "org.evsyukov.hermes.macos.push.enabled"
-
-    init(session: DashboardSession) {
-        let store = PushStore()
+    init(session: DashboardSession, profile: String) {
+        let store = PushStore(profile: profile)
         self.store = store
         self.session = session
         self.server = store.server
@@ -43,14 +41,20 @@ final class PushModel {
         self.password = ""
         // Only when push is on: a Keychain item costs the person a password to open, and one for a
         // feature that is off is a password for nothing.
-        if UserDefaults.standard.bool(forKey: Self.enabledKey),
+        if UserDefaults.standard.bool(forKey: store.enabledKey),
            case .basic(let name, let secret)? = store.loadCredentials()?.kind {
             self.user = name
             self.password = secret
         }
     }
 
-    var isEnabled: Bool { UserDefaults.standard.bool(forKey: Self.enabledKey) }
+    var isEnabled: Bool { UserDefaults.standard.bool(forKey: store.enabledKey) }
+
+    func stopListening() {
+        onPush = nil
+        if let listener { Task { await listener.stop() } }
+        listener = nil
+    }
 
     /// A topic name for a Mac that has none: ntfy topics for pushes all start with `up`.
     var suggestedTopic: String {
@@ -88,11 +92,12 @@ final class PushModel {
 
             let keys = try keysForSubscription()
             let token = try await session.accessToken()
-            try await PushAPI(endpoint: session.endpoint).register(
+            try await session.pushAPI.register(
                 PushSubscription(endpoint: ntfy.endpoint, keys: keys, name: "Hermes for macOS", device: device),
                 token: token
             )
-            UserDefaults.standard.set(true, forKey: Self.enabledKey)
+            guard onPush != nil else { return }
+            UserDefaults.standard.set(true, forKey: store.enabledKey)
             try await startListening()
         } catch {
             state = .failed(ErrorMessage.of(error))
@@ -103,21 +108,22 @@ final class PushModel {
         let keys = store.loadKeys()
         if let listener { await listener.stop() }
         listener = nil
-        UserDefaults.standard.set(false, forKey: Self.enabledKey)
+        UserDefaults.standard.set(false, forKey: store.enabledKey)
         state = .off
-        store.forgetCredentials()
+        do { try store.forgetCredentials() }
+        catch { detail = ErrorMessage.of(error) }
 
         guard let keys, !store.topic.isEmpty,
               let ntfy = NtfyTopic(address: store.server + "/" + store.topic),
               let token = try? await session.accessToken() else { return }
         _ = keys
-        try? await PushAPI(endpoint: session.endpoint).unregister(endpoint: ntfy.endpoint, token: token)
+        try? await session.pushAPI.unregister(endpoint: ntfy.endpoint, token: token)
     }
 
     /// Asks the dashboard to push to every subscription — this Mac and the phone alike.
     func sendTest() async {
         do {
-            try await PushAPI(endpoint: session.endpoint).test(token: try await session.accessToken())
+            try await session.pushAPI.test(token: try await session.accessToken())
             detail = "The dashboard pushed to every subscriber, this Mac and the phone alike."
         } catch {
             detail = ErrorMessage.of(error)
@@ -134,6 +140,7 @@ final class PushModel {
             topic: ntfy,
             credentials: store.loadCredentials(),
             keys: keys,
+            stream: URLSessionLineStream(route: session.route),
             onPush: { [weak self] push in
                 Task { @MainActor in
                     self?.lastPush = push

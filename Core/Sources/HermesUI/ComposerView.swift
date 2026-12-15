@@ -1,10 +1,12 @@
 import AppKit
 import HermesCore
+import ImageIO
 import SwiftUI
 
 /// Where a message is written. Return sends; Shift+Return and Option+Return start a new line — a chat is
 /// not a form, and the person should not have to reach for the mouse to say something.
 public struct ComposerView: View {
+    @AppStorage("enterSends") private var enterSends = true
     @Binding public var text: String
     /// A turn runs: the field still takes words, the button turns into a stop.
     public let isRunning: Bool
@@ -42,9 +44,7 @@ public struct ComposerView: View {
                 HStack(spacing: 8) {
                     ForEach(drafts) { draft in
                         HStack(spacing: 5) {
-                            Image(systemName: draft.isImage ? "photo" : "doc")
-                                .font(.system(size: 9))
-                                .foregroundStyle(.secondary)
+                            DraftThumbnail(draft: draft)
                             Text(draft.name)
                                 .font(Theme.Fonts.sessionMeta)
                                 .lineLimit(1)
@@ -88,7 +88,7 @@ public struct ComposerView: View {
                     // edits, so the newline lands where the cursor is, not at the end.
                     .onKeyPress(phases: .down) { press in
                         guard press.key == .return else { return .ignored }
-                        if press.modifiers.contains(.shift) || press.modifiers.contains(.option) {
+                        if !enterSends || press.modifiers.contains(.shift) || press.modifiers.contains(.option) {
                             if let editor = NSApplication.shared.keyWindow?.firstResponder as? NSTextView {
                                 editor.insertNewline(nil)
                             } else {
@@ -123,7 +123,7 @@ public struct ComposerView: View {
                     .buttonStyle(.borderedProminent)
                     .clipShape(Circle())
                     .disabled(!hasContent)
-                    .help(isRunning ? "Add to queue" : "Send the message")
+                    .help("Send the message")
                 }
             }
             .padding(.horizontal, Theme.Metrics.contentPadding)
@@ -139,6 +139,31 @@ public struct ComposerView: View {
     private func send() {
         guard hasContent else { return }
         onSend()
+    }
+}
+
+private struct DraftThumbnail: View {
+    let draft: AttachmentDraft
+    @State private var thumbnail: CGImage?
+
+    var body: some View {
+        Group {
+            if let thumbnail {
+                Image(decorative: thumbnail, scale: 2).resizable().scaledToFit().frame(width: 32, height: 32)
+            } else {
+                Image(systemName: draft.isImage ? "photo" : "doc").foregroundStyle(.secondary)
+            }
+        }.task(id: draft.id) {
+            guard draft.isImage else { return }
+            thumbnail = await Task.detached(priority: .utility) { [data = draft.data] () -> CGImage? in
+                guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+                return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 64,
+                    kCGImageSourceCreateThumbnailWithTransform: true
+                ] as CFDictionary)
+            }.value
+        }
     }
 }
 

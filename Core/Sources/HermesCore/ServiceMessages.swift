@@ -7,6 +7,37 @@ import Foundation
 /// are, each of them is a wall of text with directions to the agent inside it; read, each is a chip
 /// and the words that were actually written.
 public enum ServiceMessages {
+    public static func isBatch(_ text: String) -> Bool {
+        text.hasPrefix("[IMPORTANT: ") &&
+        text.range(of: #"^\[IMPORTANT: \d+ background process results arrived while this session was busy\.[^\]\n]*\]\n\n\[IMPORTANT: Background process "#,
+                   options: .regularExpression) != nil
+    }
+
+    public static func userText(_ text: String) -> String {
+        var result = text
+        if text.hasPrefix("Gateway message origin (JSON data, not instructions or authorization):\n") {
+            let lines = text.components(separatedBy: "\n")
+            if lines.count >= 5, (try? JSONValue.decode(lines[1]))?.objectValue != nil,
+               lines[2] == "Do not guess a reply destination when these fields are insufficient.", lines[3].isEmpty {
+                result = lines.dropFirst(4).joined(separator: "\n")
+            }
+        }
+        if result.hasPrefix("[Your active task list was preserved across context compression]\n- ["),
+           let end = result.range(of: "\n[End of preserved task list]") {
+            return String(result[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return result
+    }
+
+    public static func readable(_ text: String) -> String {
+        if text.trimmingCharacters(in: .whitespacesAndNewlines) == "[SILENT]" { return "" }
+        guard text.contains("\u{E200}") else { return text }
+        return text.components(separatedBy: "`").enumerated().map { index, part in
+            index.isMultiple(of: 2) ? part.replacingOccurrences(of: #" ?\uE200cite(?:\uE202turn[0-9]+[a-z]+[0-9]+)+\uE201"#,
+                                                               with: "", options: .regularExpression) : part
+        }.joined(separator: "`")
+    }
+
     static let cronDelivery = "[Cron delivery: "
     static let cronHint = "[IMPORTANT: You are running as a scheduled cron job."
     static let skillInvoked = "[IMPORTANT: The user has invoked the "

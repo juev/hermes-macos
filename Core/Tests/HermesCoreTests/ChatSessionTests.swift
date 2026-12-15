@@ -32,6 +32,108 @@ struct ChatSessionTests {
         socket.push(frame.encodedString)
     }
 
+    @Test(arguments: [true, false])
+    func correctionFallback(definite: Bool) async throws {
+        let socket = FakeSocket()
+        socket.push(readyFrame(sessionAuthority: true))
+        let gateway = await connected(ScriptedTransport([.socket(socket)]))
+        let chat = ChatSession(gateway: gateway)
+        async let join = chat.join(storedID: "stored")
+        try await answer(socket, for: "session.resume", result: ["session_id":"live", "running":true, "execution_generation":17])
+        _ = try await join
+        async let send = chat.submit("change", id: "client")
+        try await answer(socket, for: "config.get", result: ["value":"steer"])
+        try await answer(socket, for: "session.steer", result: definite ? ["status":"rejected","delivered":false] : ["status":"rejected"])
+        if definite {
+            try await answer(socket, for: "prompt.submit", result: ["status":"queued","admission_id":"A"])
+        }
+        let outcome = try await send
+        #expect(outcome.delivery == (definite ? .queued : .unknown))
+        let submissions = socket.sentFrames.filter { $0["method"] == "prompt.submit" }
+        #expect(submissions.count == (definite ? 1 : 0))
+        if definite { #expect(submissions.first?["params"]?["submission_id"] == "client") }
+        await gateway.stop()
+    }
+
+    @Test func lostReceiptNeverReplayed() async throws {
+        let first = FakeSocket()
+        let next = FakeSocket()
+        first.push(readyFrame(sessionAuthority: true))
+        next.push(readyFrame(sessionAuthority: true))
+        let gateway = await connected(ScriptedTransport([.socket(first), .socket(next)]))
+        let chat = ChatSession(gateway: gateway)
+        async let join = chat.join(storedID: "stored")
+        try await answer(first, for: "session.resume", result: ["session_id":"live"])
+        _ = try await join
+        async let send = chat.submit("exactly once")
+        try await waitUntil { first.sentFrames.contains { $0["method"] == "prompt.submit" } }
+        first.finish()
+        do {
+            _ = try await send
+            Issue.record("Lost receipt was treated as successful")
+        } catch { }
+        try await waitUntil { await gateway.currentGeneration() == 2 }
+        async let resume = chat.rejoin()
+        try await answer(next, for: "session.resume", result: ["session_id":"live"])
+        _ = try await resume
+        #expect(first.sentFrames.filter { $0["method"] == "prompt.submit" }.count == 1)
+        #expect(!next.sentFrames.contains { $0["method"] == "prompt.submit" })
+        await gateway.stop()
+    }
+
+    @Test func explicitPhotoAndDraftModel() async throws {
+        let socket = FakeSocket()
+        socket.push(readyFrame(sessionAuthority: true))
+        let gateway = await connected(ScriptedTransport([.socket(socket)]))
+        let chat = ChatSession(gateway: gateway)
+        async let create = chat.create(provider: "p", model: "m")
+        try await answer(socket, for: "session.create", result: ["session_id":"live","stored_session_id":"stored"])
+        _ = try await create
+        #expect(socket.sentFrames.last?["params"] == ["source":"gui","provider":"p","model":"m"])
+        let photo = AttachmentDraft(name: "pic.png", mime: "image/png", data: Data([1]))
+        async let submit = chat.submit("caption", files: [photo])
+        try await answer(socket, for: "runtime.describe", result: [:])
+        try await answer(socket, for: "image.attach_bytes", result: ["path":"/image","mime":"image/png"])
+        try await answer(socket, for: "prompt.submit", result: ["status":"started"])
+        _ = try await submit
+        #expect(socket.sentFrames.last?["params"]?["attachments"] == [["path":"/image","mime":"image/png"]])
+        await gateway.stop()
+    }
+
+    @Test(arguments: ["queue", "steer", "interrupt"])
+    func busy(policy: String) async throws {
+        let socket = FakeSocket()
+        socket.push(readyFrame(sessionAuthority: true))
+        let gateway = await connected(ScriptedTransport([.socket(socket)]))
+        let chat = ChatSession(gateway: gateway)
+        async let join = chat.join(storedID: "stored")
+        try await answer(socket, for: "session.resume", result: [
+            "session_id":"live", "running":true, "execution_generation":17,
+            "prompts":[["kind":"approval", "prompt_id":"p", "execution_generation":16, "choices":["once","deny"]]]
+        ])
+        _ = try await join
+        let params = try #require(socket.sentFrames.last?["params"])
+        #expect(params["close_on_disconnect"] == nil && params["inline_images"] == nil)
+        let questions = Recorder<AgentQuestion>()
+        await chat.setQuestionSink { questions.record($0) }
+        let question = try #require(questions.all.first)
+        async let response = chat.answer(question, with: AgentAnswer.approval("once"))
+        try await answer(socket, for: "approval.respond", result: ["status":"resolved","prompt_id":"p"])
+        let accepted = await response
+        #expect(accepted)
+        #expect(socket.sentFrames.last?["params"]?["execution_generation"] == 16)
+        async let send = chat.submit("change")
+        try await answer(socket, for: "config.get", result: ["value": .string(policy)])
+        let method = policy == "queue" ? "prompt.submit" : policy == "steer" ? "session.steer" : "session.redirect"
+        try await answer(socket, for: method, result: ["status": policy == "interrupt" ? "redirected" : "queued"])
+        let receipt = try await send
+        #expect(receipt.delivery == (policy == "queue" ? .queued : policy == "steer" ? .steered : .redirected))
+        #expect(!socket.sentFrames.contains { $0["method"] == "session.interrupt" })
+        #expect(socket.sentFrames.last?["params"]?["queued"] == nil)
+        if policy != "queue" { #expect(socket.sentFrames.last?["params"]?["execution_generation"] == 17) }
+        await gateway.stop()
+    }
+
     @Test("Joining a stored chat asks for its live session")
     func join() async throws {
         let socket = FakeSocket()
@@ -96,12 +198,11 @@ struct ChatSessionTests {
         let sent = try #require(socket.sentFrames.last { $0["method"]?.stringValue == "prompt.submit" })
         #expect(sent["params"]?["session_id"]?.stringValue == "live-1")
         #expect(sent["params"]?["text"]?.stringValue == "Привет")
-        // Even an apparently idle chat can become busy between its snapshot and this request.
-        #expect(sent["params"]?["queued"]?.boolValue == true)
+        #expect(sent["params"]?["queued"] == nil)
         #expect(sent["params"]?["submission_id"]?.stringValue?.isEmpty == false)
         let sentFrame: JSONValue = ["jsonrpc": "2.0", "id": sent["id"] ?? "x", "result": [:]]
         socket.push(sentFrame.encodedString)
-        try await sending
+        _ = try await sending
 
         async let stopping = chat.interrupt()
         try await waitUntil { socket.sentFrames.contains { $0["method"]?.stringValue == "session.interrupt" } }
@@ -109,6 +210,32 @@ struct ChatSessionTests {
         let stopFrame: JSONValue = ["jsonrpc": "2.0", "id": stop["id"] ?? "x", "result": [:]]
         socket.push(stopFrame.encodedString)
         try await stopping
+        await gateway.stop()
+    }
+
+    @Test func previousWorkerCannotClaimQueuedTextAndNextPhoto() async throws {
+        let socket = FakeSocket()
+        socket.push(readyFrame())
+        let gateway = await connected(ScriptedTransport([.socket(socket)]))
+        let chat = ChatSession(gateway: gateway, hub: ChatHub(gateway: gateway))
+        async let join = chat.join(storedID: "stored")
+        try await answer(socket, for: "session.resume", result: ["session_id":"live"])
+        _ = try await join
+        let received = Recorder<GatewayEvent>()
+        await chat.setEventSink { received.record($0) }
+        let first = #"{"jsonrpc":"2.0","method":"event","params":{"type":"message.start","session_id":"live","seq":12}}"#
+        socket.push(first)
+        try await waitUntil { received.all.count == 1 }
+        async let send = chat.submit("queued")
+        try await answer(socket, for: "prompt.submit", result: ["status":"queued"])
+        _ = try await send
+        socket.push(first)
+        socket.push(#"{"jsonrpc":"2.0","method":"event","params":{"type":"message.complete","session_id":"live","seq":13,"payload":{"status":"error"}}}"#)
+        try await waitUntil { received.all.last?.seq == 13 }
+        #expect(received.all.compactMap(\.seq) == [12, 13])
+        await #expect(throws: SubmissionError.busy) { try await chat.checkPhoto() }
+        let stage = await gateway.photos("live")
+        await #expect(throws: SubmissionError.busy) { try await stage.acquire(photo: true) }
         await gateway.stop()
     }
 
@@ -432,7 +559,7 @@ struct NewChatTests {
         #expect(prompt["params"]?["session_id"]?.stringValue == "live-new")
         let promptAnswer: JSONValue = ["jsonrpc": "2.0", "id": prompt["id"] ?? "x", "result": [:]]
         socket.push(promptAnswer.encodedString)
-        try await sending
+        _ = try await sending
         await gateway.stop()
     }
 
