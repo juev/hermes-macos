@@ -42,6 +42,48 @@ struct MarkdownTests {
         #expect(blocks[8].kind == .rule)
     }
 
+    @Test("Quoted lines and a bare marker form one quote with a blank line")
+    func multilineQuote() throws {
+        let blocks = Markdown.blocks("""
+        До цитаты
+        > ✅ **Готово**
+        > Проверили `api.example.org`.
+        >
+        > Ошибок нет.
+        После цитаты
+        """)
+        #expect(blocks == [
+            Markdown.Block(kind: .paragraph, text: "До цитаты"),
+            Markdown.Block(kind: .quote, text: "✅ **Готово**\nПроверили `api.example.org`.\n\nОшибок нет."),
+            Markdown.Block(kind: .paragraph, text: "После цитаты")
+        ])
+        let quote = try #require(blocks.first { $0.kind == .quote })
+        let rendered = Markdown.inline(quote.text)
+        #expect(String(rendered.characters) == "✅ Готово\nПроверили api.example.org.\n\nОшибок нет.")
+    }
+
+    @Test("Unmarked blank lines split quotes and fenced markers stay literal")
+    func quoteBoundaries() {
+        let blocks = Markdown.blocks("""
+        > Первая
+
+        > Вторая
+        ```text
+        > строка
+        >
+        ```
+        > Третья
+        >= 10
+        """)
+        #expect(blocks == [
+            Markdown.Block(kind: .quote, text: "Первая"),
+            Markdown.Block(kind: .quote, text: "Вторая"),
+            Markdown.Block(kind: .code(language: "text"), text: "> строка\n>"),
+            Markdown.Block(kind: .quote, text: "Третья"),
+            Markdown.Block(kind: .paragraph, text: ">= 10")
+        ])
+    }
+
     @Test("A fence that is never closed still becomes a block")
     func openFence() {
         let blocks = Markdown.blocks("before\n\n```\nlet x = 1")

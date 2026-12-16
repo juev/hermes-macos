@@ -115,6 +115,43 @@ struct SnapshotTests {
         #expect(FileManager.default.fileExists(atPath: Self.output.appendingPathComponent("transcript.png").path))
     }
 
+    @Test("An accepted correction and its receipt between two parts of an answer")
+    func inlineCorrection() throws {
+        let prompt = ChatItem.user(UserBubble(key: "p", text: "Проверь домен"))
+        var answer = AssistantTurn(key: "a", parts: [.text("Проверяю DNS.")], streaming: true)
+        let point = try #require(CorrectionPoint.capture([prompt, .assistant(answer)]))
+        let change = ChatCorrection(bubble: UserBubble(key: "c", text: "И сертификат"), point: point, delivery: .steered)
+        answer.parts.append(.text("Сертификат действует ещё 30 дней."))
+        answer.streaming = false
+        let rows = CorrectionDisplay.project([prompt, .assistant(answer)], corrections: [change])
+        let content = TranscriptContent(items: rows)
+            .frame(width: 520, alignment: .leading)
+            .background(Color(nsColor: .textBackgroundColor))
+            .environment(\.colorScheme, .light)
+        let renderer = ImageRenderer(content: content)
+        renderer.scale = 2
+        try write(renderer.nsImage, to: "correction.png")
+    }
+
+    @Test("A long subagent goal leaves room for the command below it")
+    func subagentCards() throws {
+        var cards: [Subagent] = []
+        let goal = String(repeating: "Проверь изменения в приложении и перечисли возможные ошибки. ", count: 6)
+        Subagent.update(GatewayEvent(params: [
+            "type": "subagent.tool",
+            "payload": ["goal": .string(goal), "tool_preview": "git -c core.fsmonitor=false status --short"]
+        ]), cards: &cards)
+        let view = SubagentCards(cards)
+            .frame(width: 380)
+            .background(Color(nsColor: .textBackgroundColor))
+            .environment(\.colorScheme, .light)
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2
+        let image = try #require(renderer.nsImage)
+        #expect(image.size.height < 120)
+        try write(image, to: "subagent-cards.png")
+    }
+
     @Test("The transcript in the dark")
     func transcriptDark() throws {
         let content = TranscriptContent(items: Self.sample)
@@ -285,6 +322,29 @@ struct SnapshotTests {
         renderer.scale = 2
         try write(renderer.nsImage, to: "table.png")
         #expect(FileManager.default.fileExists(atPath: Self.output.appendingPathComponent("table.png").path))
+    }
+
+    @Test("A multiline quote above a table with an inline domain")
+    func quoteAndTable() throws {
+        let view = MarkdownText("""
+        > ✅ **Проверка завершена**
+        > Оба сервиса ответили.
+        >
+        > Следующая проверка через пять минут.
+
+        | Домен | Статус |
+        |---|---|
+        | `api.example.org` | Доступен |
+        | `docs.example.org` | Доступен |
+        """)
+        .padding(Theme.Metrics.contentPadding)
+        .frame(width: 480, alignment: .leading)
+        .background(Color(nsColor: .textBackgroundColor))
+        .environment(\.colorScheme, .light)
+
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2
+        try write(renderer.nsImage, to: "quote-and-table.png")
     }
 
     @Test("The composer")

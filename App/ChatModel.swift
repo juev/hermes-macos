@@ -41,7 +41,10 @@ final class ChatModel {
     private var submitting: Set<QueueKey> = []
     private var stopping: Set<QueueKey> = []
     private var queueKey: QueueKey { (selection ?? draftStoredID).map(QueueKey.stored) ?? .draft(draftQueueID) }
-    var pendingRows: [Deliveries.Row] { deliveries[queueKey]?.rows ?? [] }
+    // Keep the stream intact for tool updates, completion and notifications.
+    private var corrections = CorrectionHistory()
+    var displayedItems: [ChatItem] { corrections.display(items) }
+    var pendingRows: [Deliveries.Row] { corrections.pending(deliveries[queueKey]?.rows ?? []) }
     private var needsWatcher: Bool { running || deliveries[queueKey]?.hasQueuedMessages == true }
     private var pickedProvider: String?
     private var waitingQuestions: [AgentQuestion] = []
@@ -420,6 +423,7 @@ final class ChatModel {
         let previousRunning = needsWatcher
 
         selection = id
+        corrections = CorrectionHistory(cache.corrections(for: id))
         (draft, drafts) = savedDrafts.removeValue(forKey: .stored(id)) ?? (cache.read(ChatCache.draftName(id))?.stringValue ?? "", [])
         waitingQuestions = []
         isDraft = false
@@ -547,6 +551,7 @@ final class ChatModel {
         selection = nil
         selected = nil
         items = []
+        corrections = CorrectionHistory()
         running = false
         draftStoredID = nil
         isDraft = true
@@ -685,6 +690,8 @@ final class ChatModel {
         case .restart: confirmRestart = true; return
         default: break
         }
+        // A delayed admission can arrive after more deltas or even message.complete.
+        let point = running && command == nil && files.isEmpty ? CorrectionPoint.capture(items) : nil
         var key = queueKey
         submitting.insert(key)
         defer { submitting.remove(key) }
@@ -741,6 +748,7 @@ final class ChatModel {
             sent: prompt
         )
         deliveries[key, default: Deliveries()].begin(bubble)
+        if let point { corrections.begin(bubble, at: point) }
         if draft.trimmingCharacters(in: .whitespacesAndNewlines) == text && drafts == files {
             draft = ""
             drafts = []
@@ -751,13 +759,18 @@ final class ChatModel {
             let receipt = try await chat.submit(prompt, files: files, id: id, fromComposer: command == nil)
             guard self.chat === chat else { return }
             deliveries[key]?.acknowledge(id, receipt: receipt, items: &items)
+            if corrections.finish(id, delivery: receipt.delivery), case .stored(let storedID) = key {
+                cache.saveCorrections(corrections.accepted, for: storedID)
+            }
             if receipt.delivery == .failed || receipt.delivery == .unknown {
                 restoreDraft(text, files)
             }
             if isDraft && draftStoredID != nil { await adoptDraft() }
         } catch {
             guard self.chat === chat else { return }
-            let rejected = Delivery.failure(error) == .failed
+            let failure = Delivery.failure(error)
+            corrections.finish(id, delivery: failure)
+            let rejected = failure == .failed
             guard deliveries[key]?.failed(id, definitive: rejected) == true else { return }
             items.removeAll { $0.id == id }
             restoreDraft(text, files)
@@ -886,15 +899,13 @@ final class ChatModel {
         do {
             try await chat.retry()
             guard self.chat === chat else { return }
-            // The dashboard dropped the turn; the window drops it too and asks again.
-            if let index = items.lastIndex(where: { item in
-                if case .user(let mine) = item { return mine.key == bubble.key }
-                return false
-            }) {
-                items = Array(items.prefix(index + 1))
+            let id = UUID().uuidString
+            if corrections.retry(bubble, id: id, items: &items, deliveries: &deliveries[key, default: Deliveries()]),
+               case .stored(let storedID) = key {
+                cache.saveCorrections(corrections.accepted, for: storedID)
             }
             sendError = nil
-            let receipt = try await chat.submit(bubble.sent, fromComposer: false)
+            let receipt = try await chat.submit(bubble.sent, id: id, fromComposer: false)
             if receipt.delivery == .unknown || receipt.delivery == .failed {
                 sendError = "Delivery not confirmed."
             }
@@ -1148,6 +1159,7 @@ final class ChatModel {
         selection = nil
         selected = nil
         items = []
+        corrections = CorrectionHistory()
         await release(previous, storedID: previousID, opening: nil)
         await load()
     }
@@ -1200,6 +1212,7 @@ final class ChatModel {
         selection = nil
         selected = nil
         items = []
+        corrections = CorrectionHistory()
         question = nil
         waitingQuestions = []
         running = false

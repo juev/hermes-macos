@@ -75,6 +75,19 @@ public enum Markdown {
                 continue
             }
 
+            if let first = quotedText(trimmed) {
+                flushParagraph()
+                var quote = [first]
+                index += 1
+                while index < lines.count,
+                      let next = quotedText(lines[index].trimmingCharacters(in: .whitespaces)) {
+                    quote.append(next)
+                    index += 1
+                }
+                blocks.append(Block(kind: .quote, text: quote.joined(separator: "\n")))
+                continue
+            }
+
             // A table: a row of cells, a line of dashes under it, then the rows.
             if trimmed.contains("|"), let separator = tableSeparator(lines, after: index) {
                 flushParagraph()
@@ -84,7 +97,7 @@ public enum Markdown {
                 index += 2
                 while index < lines.count {
                     let candidate = lines[index].trimmingCharacters(in: .whitespaces)
-                    guard candidate.contains("|"), !candidate.isEmpty else { break }
+                    guard candidate.contains("|"), quotedText(candidate) == nil else { break }
                     rows.append(cells(of: candidate))
                     index += 1
                 }
@@ -110,13 +123,6 @@ public enum Markdown {
             if isRule(trimmed) {
                 flushParagraph()
                 blocks.append(Block(kind: .rule, text: ""))
-                index += 1
-                continue
-            }
-
-            if trimmed.hasPrefix("> ") {
-                flushParagraph()
-                blocks.append(Block(kind: .quote, text: String(trimmed.dropFirst(2))))
                 index += 1
                 continue
             }
@@ -177,6 +183,12 @@ public enum Markdown {
             alignments.append(left && right ? .center : right ? .trailing : .leading)
         }
         return alignments
+    }
+
+    private static func quotedText(_ line: String) -> String? {
+        if line == ">" { return "" }
+        guard line.hasPrefix("> ") else { return nil }
+        return String(line.dropFirst(2))
     }
 
     private static func headingLevel(_ line: String) -> Int? {
@@ -332,6 +344,7 @@ struct TableView: View {
                             .font(index == 0 ? .system(size: 13, weight: .semibold) : Theme.Fonts.answer)
                             .foregroundStyle(index == 0 ? .primary : .primary)
                             .lineSpacing(2)
+                            .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                             .gridColumnAlignment(alignment(column: column))
                     }

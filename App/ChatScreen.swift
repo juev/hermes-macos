@@ -365,11 +365,7 @@ struct ChatScreen: View {
                 }.padding(8)
             }
             if !model.cards.isEmpty {
-                ScrollView {
-                    ForEach(model.cards) { card in
-                        LabeledContent(card.goal, value: [card.status, card.tool].compactMap { $0 }.joined(separator: " · "))
-                    }
-                }.frame(maxHeight: 120).padding(.horizontal)
+                SubagentCards(model.cards)
             }
             detailBody
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -405,7 +401,7 @@ struct ChatScreen: View {
                         .id((model.selection ?? "") + ":" + question.id)
                     }
                     TranscriptView(
-                        items: model.items,
+                        items: model.displayedItems,
                         chatID: model.selection,
                         history: model.cache,
                         loadFile: { path in try await model.fileData(path) },

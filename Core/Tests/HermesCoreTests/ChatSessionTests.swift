@@ -122,16 +122,61 @@ struct ChatSessionTests {
         let accepted = await response
         #expect(accepted)
         #expect(socket.sentFrames.last?["params"]?["execution_generation"] == 16)
-        async let send = chat.submit("change")
+        var items: [ChatItem] = [.user(UserBubble(key: "p", text: "start")),
+                                 .assistant(AssistantTurn(key: "a", parts: [.text("before")], streaming: true))]
+        var history = CorrectionHistory()
+        var deliveries = Deliveries()
+        let change = UserBubble(key: "c", text: "change")
+        deliveries.begin(change)
+        history.begin(change, at: try #require(CorrectionPoint.capture(items)))
+        async let send = chat.submit(change.text, id: change.key)
         try await answer(socket, for: "config.get", result: ["value": .string(policy)])
+        items = LiveTurn.apply(GatewayEvent(params: ["type":"message.delta", "payload":["text":"after"]]), to: items)
+        let provisional = history.display(items)
+        #expect(history.pending(deliveries.rows).isEmpty)
+        #expect(provisional.count == 4)
+        if case .user(let pending) = provisional.dropFirst(2).first {
+            #expect(pending.correctionDelivery == .sending)
+        } else { Issue.record("The pending correction must precede the new delta") }
         let method = policy == "queue" ? "prompt.submit" : policy == "steer" ? "session.steer" : "session.redirect"
         try await answer(socket, for: method, result: ["status": policy == "interrupt" ? "redirected" : "queued"])
         let receipt = try await send
+        deliveries.acknowledge(change.key, receipt: receipt, items: &items)
+        history.finish(change.key, delivery: receipt.delivery)
+        let rendered = history.display(items)
+        #expect(items.count == 2)
+        if policy == "queue" {
+            #expect(history.pending(deliveries.rows).map(\.delivery) == [.queued])
+            #expect(rendered == items)
+        } else {
+            #expect(history.pending(deliveries.rows).isEmpty)
+            #expect(rendered.map(\.id) == provisional.map(\.id))
+            if case .user(let correction) = rendered.dropFirst(2).first {
+                #expect(correction.correctionDelivery == receipt.delivery)
+            } else { Issue.record("Missing correction") }
+        }
         #expect(receipt.delivery == (policy == "queue" ? .queued : policy == "steer" ? .steered : .redirected))
         #expect(!socket.sentFrames.contains { $0["method"] == "session.interrupt" })
         #expect(socket.sentFrames.last?["params"]?["queued"] == nil)
         if policy != "queue" { #expect(socket.sentFrames.last?["params"]?["execution_generation"] == 17) }
         await gateway.stop()
+    }
+
+    @Test(arguments: [Delivery.unknown, .failed, .cancelled])
+    func rejectedCorrection(_ status: Delivery) throws {
+        let items: [ChatItem] = [.user(UserBubble(key: "p", text: "start")),
+                                 .assistant(AssistantTurn(key: "a", parts: [.text("before")], streaming: true))]
+        var history = CorrectionHistory()
+        var deliveries = Deliveries()
+        let change = UserBubble(key: "c", text: "change")
+        deliveries.begin(change)
+        history.begin(change, at: try #require(CorrectionPoint.capture(items)))
+        var working = items
+        deliveries.acknowledge(change.key, receipt: Receipt(live: "live", admission: nil, delivery: status), items: &working)
+        history.finish(change.key, delivery: status)
+        #expect(history.display(working) == items)
+        #expect(history.accepted.isEmpty)
+        #expect(history.pending(deliveries.rows).map(\.delivery) == [status])
     }
 
     @Test("Joining a stored chat asks for its live session")

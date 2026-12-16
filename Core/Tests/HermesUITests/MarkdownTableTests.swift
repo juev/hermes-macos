@@ -42,6 +42,25 @@ struct MarkdownTableTests {
         #expect(blocks.last?.text == "Дальше — обычный текст.")
     }
 
+    @Test("A quoted pipe ends the table and the domain cell renders without backticks")
+    func domainAndQuote() throws {
+        let blocks = Markdown.blocks("""
+        | Домен | Статус |
+        |---|---|
+        | `api.example.org` | Доступен |
+        > HTTP | HTTPS
+        > Оба работают.
+        """)
+        #expect(blocks.map(\.kind) == [.table, .quote])
+        let table = try #require(blocks.first)
+        #expect(table.rows == [["Домен", "Статус"], ["`api.example.org`", "Доступен"]])
+        let domain = try #require(table.rows.last?.first)
+        let rendered = Markdown.inline(domain)
+        #expect(String(rendered.characters) == "api.example.org")
+        #expect(rendered.runs.first?.inlinePresentationIntent?.contains(.code) == true)
+        #expect(blocks.last?.text == "HTTP | HTTPS\nОба работают.")
+    }
+
     @Test("A pipe in a paragraph is not a table")
     func notATable() {
         let blocks = Markdown.blocks("Выбор один: `a | b` — или нет.")

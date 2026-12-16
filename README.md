@@ -37,8 +37,11 @@ leaves the connection to you.
 - **⌘N** opens a draft. Pick a model before the first send. Return sends by default; Shift+Return
   and Option+Return insert a line break. Attach pictures or files up to 25 MB each.
   Click a delivered file for Quick Look. Right-click an answer to copy, share or hear it.
+  You can select text within a table cell or across all paragraphs of a quote.
 - **Send** also works during a reply. The gateway decides whether to queue the message, steer the
-  current turn or redirect it. If delivery is unknown, check the chat before sending again.
+  current turn or redirect it. A correction appears between the text you saw when you pressed
+  Send and the rest of the answer. Queued messages stay below the composer until they start.
+  If delivery is unknown, check the chat before sending again.
   Hermes does not automatically retry an uncertain send. On older dashboards a picture may have
   to wait in the composer until the preceding message starts.
 - **Commands** include `/new`, `/model`, `/stop` and `/restart`. Restart interrupts active runs
@@ -142,7 +145,9 @@ pictures above are rendered the same way from synthetic data.
 
 ## Local data
 
-Pins stay on this Mac. Text drafts survive relaunch; unsent files stay in memory. Reopening a chat
+Pins stay on this Mac. Text drafts survive relaunch; unsent files stay in memory. To restore the
+order of a conversation, the profile cache saves accepted corrections, their delivery status and
+the text already visible at Send. Deleting the chat removes these records. Reopening a chat
 reads the server's history and pending messages. Old temporary copies without an account identifier
 are left in place and never imported into another account. Configure push per profile if you used
 the old shared subscription.

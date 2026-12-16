@@ -133,12 +133,15 @@ public struct StoredMessage: Sendable, Equatable {
     public let images: [String]
     public let commentary: [String]
     public let messageUID: String?
+    public let submissionID: String?
+    public let steer: Bool
     var stableID: String { messageUID.map { "uid:" + $0 } ?? String(rowID) }
 
     public init(
         rowID: Int, role: String, text: String, reasoning: String? = nil, toolCalls: [ToolCall] = [],
         toolName: String? = nil, toolCallID: String? = nil, timestamp: Date? = nil, hidden: Bool = false,
-        images: [String] = [], commentary: [String] = [], messageUID: String? = nil
+        images: [String] = [], commentary: [String] = [], messageUID: String? = nil,
+        submissionID: String? = nil, steer: Bool = false
     ) {
         self.rowID = rowID
         self.role = role
@@ -152,6 +155,8 @@ public struct StoredMessage: Sendable, Equatable {
         self.images = images
         self.commentary = commentary
         self.messageUID = messageUID
+        self.submissionID = submissionID
+        self.steer = steer
     }
 }
 
@@ -209,14 +214,20 @@ extension StoredMessage {
     /// The openings the dashboard wrote for the model itself before it learned to say so with a
     /// `display_kind`; only them identifies such a row on an older dashboard.
     static let oldNotices = ["[IMPORTANT: Background process ", "[ASYNC DELEGATION BATCH COMPLETE", "[System: "]
+    private static let redirectPrefix = "[Context from the interrupted assistant response]\n[This response was interrupted by a user correction.]"
 
     public init?(_ json: JSONValue) {
         let role = json["role"]?.stringValue ?? "assistant"
         let (text, images) = Self.content(json["content"])
-        let kind = json["display_kind"]?.stringValue
+        // ../hermes/docs/protocol.md §7: only the marker is useful, never the model-only text.
+        var kind = json["display_kind"]?.stringValue
+        if role == "user", kind == nil, json["api_content"]?.stringValue?.hasPrefix(Self.redirectPrefix) == true {
+            kind = "steer"
+        }
         let summary = json["_compressed_summary"]?.flag == true
         let projected = json["display_content"]?.stringValue ?? (summary ? "" : text)
-        let submitted = json["display_metadata"]?["submission_id"]?.stringValue != nil
+        let submissionID = json["display_metadata"]?["submission_id"]?.stringValue
+        let submitted = submissionID != nil
         let shown = role == "user" ? (submitted ? projected : ServiceMessages.userText(projected)) : ServiceMessages.readable(projected)
 
         // A user row the dashboard wrote for the model: the person did not write it.
@@ -247,7 +258,9 @@ extension StoredMessage {
             images: summary ? [] : images,
             commentary: json["display_commentary"]?.arrayValue?.compactMap(\.stringValue)
                 .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? [],
-            messageUID: json["message_uid"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+            messageUID: json["message_uid"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 },
+            submissionID: submissionID,
+            steer: role == "user" && kind == "steer"
         )
     }
 
