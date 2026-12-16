@@ -49,10 +49,10 @@ public struct ChatCorrection: Codable, Equatable, Sendable {
     fileprivate let timestamp: Date?
     fileprivate let point: CorrectionPoint
 
-    public init(bubble: UserBubble, point: CorrectionPoint, delivery: Delivery) {
+    public init(bubble: UserBubble, point: CorrectionPoint, delivery: Delivery, sentAt: Date? = nil) {
         id = bubble.key
         text = bubble.text
-        timestamp = bubble.timestamp
+        timestamp = sentAt ?? bubble.timestamp
         self.point = point
         self.delivery = delivery
     }
@@ -63,7 +63,7 @@ public struct ChatCorrection: Codable, Equatable, Sendable {
 
     fileprivate func row(matching echo: UserBubble? = nil) -> ChatItem {
         .user(UserBubble(key: echo?.key ?? id, text: text, attachments: echo?.attachments ?? [],
-                         rowID: echo?.rowID, timestamp: timestamp ?? echo?.timestamp,
+                         rowID: echo?.rowID, timestamp: echo?.timestamp ?? timestamp,
                          submissionID: echo?.submissionID ?? id, steer: echo?.steer ?? false,
                          correctionDelivery: delivery))
     }
@@ -71,10 +71,11 @@ public struct ChatCorrection: Codable, Equatable, Sendable {
 
 /// Only split the display. LiveTurn and Deliveries continue reducing the original transcript.
 public enum CorrectionDisplay {
-    public static func project(_ items: [ChatItem], corrections: [ChatCorrection]) -> [ChatItem] {
+    public static func project(_ items: [ChatItem], corrections: [ChatCorrection], hasEarlier: Bool = false) -> [ChatItem] {
         var rows = items
         var cuts: [String: [Cut]] = [:]
         var checkpoints: [String: ChatCorrection] = [:]
+        var detached: [(ChatCorrection, Date)] = []
         var seen = Set<String>()
         for correction in corrections where [.sending, .steered, .redirected].contains(correction.delivery) {
             guard seen.insert(correction.id).inserted else { continue }
@@ -137,6 +138,31 @@ public enum CorrectionDisplay {
             }
             if let target, case .assistant = rows[target] {
                 cuts[rows[target].id, default: []].append(cut)
+            } else if correction.delivery != .sending, let sent = correction.timestamp {
+                detached.append((correction, sent))
+            }
+        }
+        if !detached.isEmpty {
+            // protocol.md: resolve saved boundaries first. A time match hides only
+            // the local copy, never giving an ID-less server row our receipt.
+            var claimed = Set(checkpoints.keys)
+            let start = items.lazy.compactMap(\.timestamp).first
+            for (correction, sent) in detached {
+                if hasEarlier {
+                    guard let start, sent >= start else { continue }
+                }
+                let slot = insertionIndex(in: items, after: sent)
+                let neighbors = [slot - 1, slot].filter { index in
+                    guard items.indices.contains(index), case .user(let user) = items[index],
+                          user.rowID != nil, user.steer, user.submissionID == nil, !claimed.contains(user.key),
+                          user.text == correction.text.trimmed, let time = user.timestamp else { return false }
+                    return abs(time.timeIntervalSince(sent)) <= 5
+                }
+                if neighbors.count == 1 {
+                    claimed.insert(items[neighbors[0]].id)
+                } else {
+                    rows.insert(correction.row(), at: insertionIndex(in: rows, after: sent))
+                }
             }
         }
         guard !cuts.isEmpty else { return rows }
@@ -149,6 +175,16 @@ public enum CorrectionDisplay {
             }
         }
         return result
+    }
+
+    private static func insertionIndex(in rows: [ChatItem], after sent: Date) -> Int {
+        rows.firstIndex { row in
+            if let time = row.timestamp { return time > sent }
+            // An optimistic prompt and its live answer follow the stored page.
+            if case .user(let user) = row { return user.rowID == nil }
+            if case .assistant(let turn) = row { return turn.streaming }
+            return false
+        } ?? rows.endIndex
     }
 
     /// Peel off continuations from the end. Each point describes the whole prefix at Send.

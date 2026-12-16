@@ -350,6 +350,109 @@ struct CorrectionTests {
         #expect(records.accepted == [kept])
     }
 
+    private func detached(_ id: String, sent: Double, delivery: Delivery = .steered) throws -> ChatCorrection {
+        let stream = AssistantTurn(key: "lost", parts: [.text("old draft")], streaming: true)
+        let point = try #require(CorrectionPoint.capture([prompt, .assistant(stream)]))
+        let bubble = UserBubble(key: id, text: "again", timestamp: Date(timeIntervalSince1970: sent))
+        return ChatCorrection(bubble: bubble, point: point, delivery: delivery)
+    }
+
+    private func saved(_ id: Int, _ text: String, time: Double, marked: Bool = false, submission: String? = nil) -> ChatItem {
+        .user(UserBubble(key: "u\(id)", text: text, rowID: id, timestamp: Date(timeIntervalSince1970: time),
+                         submissionID: submission, steer: marked))
+    }
+
+    @Test("A detached correction precedes a later reply, even after reopening the cache")
+    func detachedOrder() throws {
+        let accepted = try detached("c", sent: 20)
+        let old = try correction([.text("old draft")], id: "untimed")
+        let data = try JSONEncoder().encode([accepted, old])
+        let history = CorrectionHistory(try JSONDecoder().decode([ChatCorrection].self, from: data))
+        let items = [saved(1, "start", time: 10), saved(7, "next", time: 100),
+                     ChatItem.assistant(AssistantTurn(key: "live", parts: [], streaming: true))]
+        let rows = history.display(items)
+        #expect(rows.map(\.id) == ["u1", "c", "u7", "live"])
+        #expect(users(rows).map(\.correctionDelivery) == [nil, .steered, nil])
+        #expect(history.accepted == [accepted, old])
+    }
+
+    @Test("Only a unique adjacent marked row without an ID can hide a local copy")
+    func detachedNeighbors() throws {
+        let history = CorrectionHistory([try detached("c", sent: 20)])
+        let start = saved(1, "start", time: 10)
+        let end = saved(5, "end", time: 90)
+        for row in [saved(3, "again", time: 21), saved(3, "again", time: 21, marked: true, submission: "other"),
+                    saved(3, "again", time: 25.01, marked: true), saved(3, "different", time: 21, marked: true)] {
+            let rows = history.display([start, row, end])
+            #expect(rows.map(\.id) == ["u1", "c", "u3", "u5"])
+            #expect(rows.contains(row))
+        }
+        let left = saved(2, "again", time: 15, marked: true)
+        let right = saved(3, "again", time: 25, marked: true)
+        for echo in [left, right] {
+            let items = [start, echo, end]
+            #expect(history.display(items) == items)
+        }
+        #expect(history.display([start, left, right, end]).map(\.id) == ["u1", "u2", "c", "u3", "u5"])
+        let separated = [start, saved(4, "other", time: 21), right, end]
+        #expect(history.display(separated).map(\.id) == ["u1", "c", "u4", "u3", "u5"])
+    }
+
+    @Test("A partial page defers older corrections until backfill reaches them")
+    func detachedPage() throws {
+        let next = saved(7, "next", time: 100)
+        let live = ChatItem.assistant(AssistantTurn(key: "live", parts: [], streaming: true))
+        var history = CorrectionHistory([try detached("later", sent: 30), try detached("early", sent: 20, delivery: .redirected)])
+        history.hasEarlier = true
+        #expect(history.display([next, live]) == [next, live])
+        #expect(history.display([live]) == [live])
+        let earlier = [saved(1, "start", time: 20), next, live]
+        #expect(history.display(earlier).map(\.id) == ["u1", "early", "later", "u7", "live"])
+        history.hasEarlier = false
+        #expect(history.display([next, live]).map(\.id) == ["early", "later", "u7", "live"])
+        let echoes = [saved(3, "again", time: 20.5, marked: true), saved(5, "again", time: 30.5, marked: true), next, live]
+        #expect(history.display(echoes) == echoes)
+    }
+
+    @Test("An echo can hide only one copy and a saved checkpoint takes priority")
+    func detachedClaims() throws {
+        let first = try detached("first", sent: 20)
+        let second = try detached("second", sent: 20)
+        let echo = saved(3, "again", time: 21, marked: true)
+        let live = ChatItem.assistant(AssistantTurn(key: "live", parts: [], streaming: true))
+        let records = CorrectionHistory([first, second])
+        #expect(records.display([echo, live]).map(\.id) == ["second", "u3", "live"])
+        let optimistic = ChatItem.user(UserBubble(key: "new", text: "next"))
+        let tail = [saved(3, "again", time: 19, marked: true), optimistic, live]
+        #expect(CorrectionHistory([first]).display(tail) == tail)
+        let start = saved(1, "start", time: 10)
+        let anchored = try correction([.text("A")], id: "anchor", text: "again", replyingTo: start)
+        let items = [start, answer("a2", [.text("A")]), echo]
+        for order in [[first, anchored], [anchored, first]] {
+            let rows = CorrectionHistory(order).display(items)
+            #expect(rows.map(\.id) == ["u1", "a2", "first", "u3"])
+            #expect(users(rows).last?.submissionID == "anchor")
+        }
+    }
+
+    @Test("A send without a position stays pending; only acceptance enables the send-time fallback")
+    func detachedPending() throws {
+        let point = try #require(CorrectionPoint.capture([prompt, .assistant(AssistantTurn(key: "lost", parts: [], streaming: true))]))
+        var history = CorrectionHistory()
+        history.begin(UserBubble(key: "c", text: "again"), at: point, sentAt: Date(timeIntervalSince1970: 20))
+        let echo = saved(2, "again", time: 19, marked: true)
+        let next = saved(3, "next", time: 100)
+        #expect(history.display([echo, next]) == [echo, next])
+        #expect(history.display([next]) == [next])
+        let pending = try detached("pending", sent: 20, delivery: .sending)
+        #expect(CorrectionDisplay.project([next], corrections: [pending]) == [next])
+        #expect(history.accepted.isEmpty)
+        history.finish("c", delivery: .redirected)
+        #expect(history.display([echo, next]) == [echo, next])
+        #expect(history.display([next]).map(\.id) == ["c", "u3"])
+        #expect(history.accepted.count == 1)
+    }
+
     @Test("Non-corrections and closed turns do not acquire a display boundary")
     func controls() throws {
         let closed = [storedPrompt, answer("a2", [.text("beforeafter")])]

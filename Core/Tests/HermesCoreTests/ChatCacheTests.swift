@@ -40,6 +40,16 @@ struct ChatCacheTests {
         #expect(profile("one", "a").read(ChatCache.draftName(nil)) == nil)
     }
 
+    @Test("A verified cached prefix determines whether there are earlier messages", arguments: [true, false])
+    func prefix(hasEarlier: Bool) {
+        let old: JSONValue = ["messages":[["id":1],["id":2]], "pagination":["has_more":.bool(hasEarlier)]]
+        let newest: JSONValue = ["messages":[["id":2],["id":3]], "pagination":["has_more":true]]
+        let page = ChatCache.preservingPrefix(old, newest: newest)
+        #expect(page["messages"]?.arrayValue?.compactMap { $0["id"]?.intValue } == [1,2,3])
+        #expect(ChatCache.hasEarlier(in: page) == hasEarlier)
+        #expect(ChatCache.hasEarlier(in: newest))
+    }
+
     @Test("Nothing there reads as nothing, not as an error")
     func missing() async throws {
         let cache = ChatCache(root: temporaryRoot())
