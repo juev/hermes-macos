@@ -1,15 +1,18 @@
+import Foundation
+
 /// Display state for the open chat. The composer admits one submission at a time.
 /// A pending correction is provisional until the Gateway chooses a delivery mode.
 public struct CorrectionHistory: Sendable {
     public private(set) var accepted: [ChatCorrection]
-    private var sending: (bubble: UserBubble, point: CorrectionPoint)?
+    private var sending: (bubble: UserBubble, point: CorrectionPoint, sentAt: Date)?
+    public var hasEarlier = false
 
     public init(_ accepted: [ChatCorrection] = []) {
         self.accepted = accepted
     }
 
-    public mutating func begin(_ bubble: UserBubble, at point: CorrectionPoint) {
-        sending = (bubble, point)
+    public mutating func begin(_ bubble: UserBubble, at point: CorrectionPoint, sentAt: Date = Date()) {
+        sending = (bubble, point, bubble.timestamp ?? sentAt)
     }
 
     /// Only accepted corrections belong in the profile cache. Other receipts go
@@ -19,7 +22,7 @@ public struct CorrectionHistory: Sendable {
         guard let sending, sending.bubble.key == id else { return false }
         self.sending = nil
         guard delivery == .redirected || delivery == .steered else { return false }
-        accepted.append(ChatCorrection(bubble: sending.bubble, point: sending.point, delivery: delivery))
+        accepted.append(ChatCorrection(bubble: sending.bubble, point: sending.point, delivery: delivery, sentAt: sending.sentAt))
         return true
     }
 
@@ -48,7 +51,7 @@ public struct CorrectionHistory: Sendable {
         if let sending {
             records.append(ChatCorrection(bubble: sending.bubble, point: sending.point, delivery: .sending))
         }
-        return CorrectionDisplay.project(items, corrections: records)
+        return CorrectionDisplay.project(items, corrections: records, hasEarlier: hasEarlier)
     }
 
     public func pending(_ rows: [Deliveries.Row]) -> [Deliveries.Row] {

@@ -394,6 +394,7 @@ final class ChatModel {
         let page = ChatCache.preservingPrefix(cache.read(name), newest: payload)
         cache.write(page, name: name)
         items = Transcript.items(from: StoredMessage.page(page))
+        corrections.hasEarlier = ChatCache.hasEarlier(in: page)
         deliveries[queueKey, default: Deliveries()].restoreHistory(page)
         let initial = items
         backfill = Task {
@@ -405,7 +406,8 @@ final class ChatModel {
             if items == initial { items = all }
             else if let boundary = initial.first?.id, let i = all.firstIndex(where: { $0.id == boundary }) {
                 items.insert(contentsOf: all.prefix(i), at: 0)
-            }
+            } else { return }
+            corrections.hasEarlier = ChatCache.hasEarlier(in: full)
         }
     }
 
@@ -440,6 +442,7 @@ final class ChatModel {
         // of the run loop as the click. The wire corrects it a moment later.
         if let cached = cache.read(ChatCache.transcriptName(chat: id)) {
             items = Transcript.items(from: StoredMessage.page(cached))
+            corrections.hasEarlier = ChatCache.hasEarlier(in: cached)
             transcriptState = .ready
             Log.app.debug("chat \(id.prefix(12), privacy: .public): painted from the cache, \(self.items.count) items")
         } else {

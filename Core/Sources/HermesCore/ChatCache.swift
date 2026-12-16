@@ -131,15 +131,26 @@ extension ChatCache {
     public static func positionName(_ id: String) -> String { "reading/" + digest(id) + ".json" }
     public static func draftName(_ id: String?) -> String { "drafts/" + (id.map(digest) ?? "new") + ".json" }
 
+    public static func hasEarlier(in page: JSONValue, limit: Int = 50) -> Bool {
+        page["pagination"]?["has_more"]?.boolValue ?? ((page["messages"]?.arrayValue?.count ?? 0) >= limit)
+    }
+
+    static func replacingMessages(in page: JSONValue, with rows: [JSONValue], hasEarlier: Bool) -> JSONValue {
+        var merged = page.objectValue ?? [:]
+        var pagination = page["pagination"]?.objectValue ?? [:]
+        pagination["has_more"] = .bool(hasEarlier)
+        merged["pagination"] = .object(pagination)
+        merged["messages"] = .array(rows)
+        return .object(merged)
+    }
+
     /// Keep a verified prefix while fetching older pages. A changed boundary invalidates the prefix.
     public static func preservingPrefix(_ old: JSONValue?, newest: JSONValue) -> JSONValue {
-        guard let rows = old?["messages"]?.arrayValue, let page = newest["messages"]?.arrayValue,
-              newest["pagination"]?["has_more"]?.boolValue ?? (page.count >= 50),
+        guard let old, let rows = old["messages"]?.arrayValue, let page = newest["messages"]?.arrayValue,
+              hasEarlier(in: newest),
               let id = page.first?["id"]?.scalarString, let boundary = rows.firstIndex(where: { $0["id"]?.scalarString == id }),
               boundary > 0 else { return newest }
-        var merged = newest.objectValue ?? [:]
-        merged["messages"] = .array(Array(rows.prefix(boundary)) + page)
-        return .object(merged)
+        return replacingMessages(in: newest, with: Array(rows.prefix(boundary)) + page, hasEarlier: hasEarlier(in: old))
     }
 
     public static func transcriptName(chat id: String) -> String {

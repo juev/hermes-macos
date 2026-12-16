@@ -38,8 +38,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.evsyukov.hermes.macos
         PRODUCT_NAME: Hermes
-        MARKETING_VERSION: 0.2.1
-        CURRENT_PROJECT_VERSION: 8
+        MARKETING_VERSION: 0.2.2
+        CURRENT_PROJECT_VERSION: 9
         INFOPLIST_FILE: App/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         CODE_SIGN_ENTITLEMENTS: App/Hermes.entitlements

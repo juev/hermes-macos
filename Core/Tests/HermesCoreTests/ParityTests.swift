@@ -198,6 +198,7 @@ struct ParityTests {
         let server = DashboardSession(endpoint: Endpoint(address: "example.test")!, transport: stub)
         let full = try await server.backfill(sessionID: "chat", newest: page)
         #expect(full["messages"]?.arrayValue?.compactMap { $0["id"]?.intValue } == (matched ? [1,2,3,4] : [3,4]))
+        #expect(full["pagination"]?["has_more"]?.boolValue == !matched)
         let query = try #require(stub.requests.first?.url.query)
         #expect(query.contains("offset=1") && query.contains("include_compacted=true") && query.contains("order=latest"))
     }

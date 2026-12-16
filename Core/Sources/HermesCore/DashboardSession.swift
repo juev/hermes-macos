@@ -198,9 +198,8 @@ public actor DashboardSession: SessionCredentials {
     }
 
     public func backfill(sessionID: String, newest: JSONValue, untilAnswerAfter mark: Date? = nil) async throws -> JSONValue {
-        var result = newest.objectValue ?? [:]
         var rows = newest["messages"]?.arrayValue ?? []
-        guard newest["pagination"]?["has_more"]?.boolValue ?? (rows.count >= 50) else { return newest }
+        guard ChatCache.hasEarlier(in: newest) else { return newest }
         var visited = Set<String>()
         while let boundary = rows.first?["id"]?.scalarString, !boundary.isEmpty, visited.insert(boundary).inserted {
             try Task.checkCancellation()
@@ -217,10 +216,11 @@ public actor DashboardSession: SessionCredentials {
                 break
             }
             rows.insert(contentsOf: older.dropLast(), at: 0)
-            if !(page["pagination"]?["has_more"]?.boolValue ?? (older.count >= 101)) { break }
+            if !ChatCache.hasEarlier(in: page, limit: 101) {
+                return ChatCache.replacingMessages(in: newest, with: rows, hasEarlier: false)
+            }
         }
-        result["messages"] = .array(rows)
-        return .object(result)
+        return ChatCache.replacingMessages(in: newest, with: rows, hasEarlier: true)
     }
 
     /// The models this dashboard can answer on, and the one it is set to.
