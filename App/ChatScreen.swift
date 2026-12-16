@@ -405,7 +405,7 @@ struct ChatScreen: View {
                         .id((model.selection ?? "") + ":" + question.id)
                     }
                     TranscriptView(
-                        items: model.items,
+                        items: model.displayedItems,
                         chatID: model.selection,
                         history: model.cache,
                         loadFile: { path in try await model.fileData(path) },

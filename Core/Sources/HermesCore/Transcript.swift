@@ -48,6 +48,10 @@ public struct UserBubble: Sendable, Equatable {
     /// What the agent was actually sent: the words of the bubble plus the directives the dashboard
     /// wrapped around them. Asking again sends this, not the bubble.
     public let sent: String
+    public let submissionID: String?
+    public let steer: Bool
+    /// Only the display projection knows the local receipt for a mid-turn correction.
+    public let correctionDelivery: Delivery?
 
     public init(
         key: String,
@@ -57,7 +61,10 @@ public struct UserBubble: Sendable, Equatable {
         timestamp: Date? = nil,
         quote: String? = nil,
         invocation: Invocation? = nil,
-        sent: String? = nil
+        sent: String? = nil,
+        submissionID: String? = nil,
+        steer: Bool = false,
+        correctionDelivery: Delivery? = nil
     ) {
         self.key = key
         self.text = text
@@ -67,6 +74,9 @@ public struct UserBubble: Sendable, Equatable {
         self.quote = quote
         self.invocation = invocation
         self.sent = sent ?? text
+        self.submissionID = submissionID
+        self.steer = steer
+        self.correctionDelivery = correctionDelivery
     }
 }
 
@@ -224,7 +234,9 @@ public enum Transcript {
                     timestamp: message.timestamp,
                     quote: quote,
                     invocation: invocation,
-                    sent: message.text
+                    sent: message.text,
+                    submissionID: message.submissionID,
+                    steer: message.steer
                 )))
 
             case "assistant":

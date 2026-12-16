@@ -314,6 +314,11 @@ struct MessageView: View {
                         }
                     }
                 }
+                if let delivery = bubble.correctionDelivery {
+                    Text(LocalizedStringKey(delivery.rawValue.capitalized))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -321,7 +326,7 @@ struct MessageView: View {
             .contextMenu {
                 Button("Copy") { Clipboard.copy(bubble.text) }
                 if let quote = bubble.quote { Button("Copy what it answers") { Clipboard.copy(quote) } }
-                if let onAskAgain { Button("Ask again") { onAskAgain(bubble) } }
+                if bubble.correctionDelivery == nil, let onAskAgain { Button("Ask again") { onAskAgain(bubble) } }
             }
         }
     }

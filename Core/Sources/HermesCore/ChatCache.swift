@@ -45,7 +45,7 @@ public final class ChatCache: @unchecked Sendable {
 
     public func forget(_ id: String) throws {
         try lock.withLock {
-            for name in [Self.transcriptName(chat: id), Self.positionName(id), Self.draftName(id)] {
+            for name in [Self.transcriptName(chat: id), Self.correctionsName(id), Self.positionName(id), Self.draftName(id)] {
                 removed.insert(name)
                 let url = file(named: name)
                 if fileManager.fileExists(atPath: url.path) { try fileManager.removeItem(at: url) }
@@ -55,45 +55,63 @@ public final class ChatCache: @unchecked Sendable {
 
     /// Reads a stored payload; nil when there is none or it is older than [maxAge].
     public func read(_ name: String, olderThan maxAge: TimeInterval? = nil) -> JSONValue? {
-        withLock {
-            readLocked(name, olderThan: maxAge)
-        }
+        guard let data = withLock({ readLocked(name, olderThan: maxAge) }) else { return nil }
+        return try? JSONValue.decode(data)
     }
 
-    private func readLocked(_ name: String, olderThan maxAge: TimeInterval?) -> JSONValue? {
+    private func readLocked(_ name: String, olderThan maxAge: TimeInterval?) -> Data? {
         guard !retired, !removed.contains(name) else { return nil }
         let url = file(named: name)
         guard let attributes = try? fileManager.attributesOfItem(atPath: url.path),
               let modified = attributes[.modificationDate] as? Date else { return nil }
         if let maxAge, Date().timeIntervalSince(modified) > maxAge { return nil }
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONValue.decode(data)
+        return try? Data(contentsOf: url)
     }
 
     /// Writes a payload, replacing what was there.
     public func write(_ json: JSONValue, name: String, ifMissing: Bool = false) {
+        write(name: name, ifMissing: ifMissing) { try json.encoded() }
+    }
+
+    private func write(name: String, ifMissing: Bool = false, encode: () throws -> Data) {
         withLock {
             guard !retired, !removed.contains(name) else { return }
             let url = file(named: name)
             if ifMissing && fileManager.fileExists(atPath: url.path) { return }
             do {
                 try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try json.encoded().write(to: url, options: .atomic)
+                try encode().write(to: url, options: .atomic)
             } catch {
                 // A cache that cannot be written is not a reason to fail anything.
             }
         }
     }
 
+    // Local display evidence is independent of the server page, which backfill can replace.
+    private static func correctionsName(_ id: String) -> String { "corrections/" + digest(id) + ".json" }
+
+    public func corrections(for id: String) -> [ChatCorrection] {
+        guard let data = withLock({ readLocked(Self.correctionsName(id), olderThan: nil) }) else { return [] }
+        return (try? JSONDecoder().decode([ChatCorrection].self, from: data)) ?? []
+    }
+
+    public func saveCorrections(_ corrections: [ChatCorrection], for id: String) {
+        let accepted = corrections.filter { $0.delivery == .steered || $0.delivery == .redirected }
+        write(name: Self.correctionsName(id)) { try JSONEncoder().encode(accepted) }
+    }
+
     /// Drops every stored chat except the ones named.
     public func keepOnlyChats(_ ids: Set<String>) {
         withLock {
-            let directory = root.appendingPathComponent("chats", isDirectory: true)
-            guard let names = try? fileManager.contentsOfDirectory(atPath: directory.path) else { return }
-            for name in names where name.hasSuffix(".json") && name != "sessions.json" {
-                let id = String(name.dropLast(5))
-                if !ids.contains(id) {
-                    try? fileManager.removeItem(at: directory.appendingPathComponent(name))
+            guard !retired else { return }
+            for folder in ["chats", "corrections"] {
+                let directory = root.appendingPathComponent(folder, isDirectory: true)
+                guard let names = try? fileManager.contentsOfDirectory(atPath: directory.path) else { continue }
+                let kept = Set(ids.map { folder == "chats" ? Self.transcriptName(chat: $0) : Self.correctionsName($0) })
+                for name in names where name.hasSuffix(".json") && name != "sessions.json" {
+                    if !kept.contains(folder + "/" + name) {
+                        try? fileManager.removeItem(at: directory.appendingPathComponent(name))
+                    }
                 }
             }
         }

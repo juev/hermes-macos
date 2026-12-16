@@ -1,6 +1,6 @@
 import Foundation
 
-public enum Delivery: String, Sendable {
+public enum Delivery: String, Codable, Sendable {
     case sending, queued, redirected, steered, started, sent, failed, cancelled, unknown
 
     public static func failure(_ error: Error) -> Delivery {
@@ -62,6 +62,10 @@ public struct Deliveries: Sendable {
 
     public mutating func begin(_ bubble: UserBubble) {
         rows.append(Row(id: bubble.key, bubble: bubble, delivery: .sending))
+    }
+
+    mutating func discardCorrections(_ ids: Set<String>) {
+        rows.removeAll { ids.contains($0.id) && ($0.delivery == .steered || $0.delivery == .redirected) }
     }
 
     @discardableResult
