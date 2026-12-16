@@ -133,6 +133,25 @@ struct SnapshotTests {
         try write(renderer.nsImage, to: "correction.png")
     }
 
+    @Test("A long subagent goal leaves room for the command below it")
+    func subagentCards() throws {
+        var cards: [Subagent] = []
+        let goal = String(repeating: "Проверь изменения в приложении и перечисли возможные ошибки. ", count: 6)
+        Subagent.update(GatewayEvent(params: [
+            "type": "subagent.tool",
+            "payload": ["goal": .string(goal), "tool_preview": "git -c core.fsmonitor=false status --short"]
+        ]), cards: &cards)
+        let view = SubagentCards(cards)
+            .frame(width: 380)
+            .background(Color(nsColor: .textBackgroundColor))
+            .environment(\.colorScheme, .light)
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2
+        let image = try #require(renderer.nsImage)
+        #expect(image.size.height < 120)
+        try write(image, to: "subagent-cards.png")
+    }
+
     @Test("The transcript in the dark")
     func transcriptDark() throws {
         let content = TranscriptContent(items: Self.sample)
